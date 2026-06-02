@@ -50,6 +50,7 @@ interface JoinOptions {
   playerId?: string;
   name?: string;
   isHost?: boolean;
+  reconnectToken?: string;
   code?: string;
   countryId?: string;
   startingCash?: number;
@@ -85,10 +86,30 @@ export class GameRoom extends Room<GameState> {
   }
 
   onJoin(client: Client, options: JoinOptions = {}): void {
-    if (this.state.phase !== 'lobby') {
-      throw new Error('ALREADY_STARTED'); // late non-member join; REJOIN is Phase 3/4
-    }
     const playerId = options.playerId ?? client.sessionId;
+    const existing = this.state.players.get(playerId);
+
+    // ── Rejoin: an existing seat (app reopen / new socket) ──
+    if (existing) {
+      // Once the game has started, the secret token is required to reclaim a seat.
+      if (this.state.phase !== 'lobby' && options.reconnectToken !== this.tokens.get(playerId)) {
+        throw new Error('BAD_TOKEN');
+      }
+      this.playerOf.set(client.sessionId, playerId);
+      if (!this.seen.has(client.sessionId)) this.seen.set(client.sessionId, new Set());
+      existing.connection = 'online';
+      client.send('JOINED', {
+        playerId,
+        code: this.state.code,
+        reconnectToken: this.tokens.get(playerId),
+      });
+      this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'online' });
+      return;
+    }
+
+    // ── New seat: lobby only ──
+    if (this.state.phase !== 'lobby') throw new Error('ALREADY_STARTED');
+
     const isHost = this.state.players.size === 0;
     this.state.players.set(
       playerId,
@@ -102,19 +123,50 @@ export class GameRoom extends Room<GameState> {
 
     // Issue the secret per-game reconnect token; the client persists it as part
     // of the active-game pointer { code, playerId, reconnectToken }.
-    const token = this.tokens.get(playerId) ?? randomUUID();
+    const token = randomUUID();
     this.tokens.set(playerId, token);
     client.send('JOINED', { playerId, code: this.state.code, reconnectToken: token });
-
     this.broadcast('PLAYER_JOINED', { playerId, name: options.name ?? 'Player' });
   }
 
-  onLeave(client: Client): void {
+  async onLeave(client: Client, consented: boolean): Promise<void> {
     const playerId = this.playerOf.get(client.sessionId);
     if (!playerId) return;
+    this.playerOf.delete(client.sessionId);
     const p = this.state.players.get(playerId);
-    if (p) p.connection = 'reconnecting'; // grace / AI takeover is Phase 3
-    this.broadcast('PLAYER_LEFT', { playerId });
+    if (!p) return;
+
+    // Lobby: free the seat; migrate host if needed.
+    if (this.state.phase === 'lobby') {
+      this.state.players.delete(playerId);
+      this.tokens.delete(playerId);
+      if (p.isHost) {
+        const next = this.state.players.values().next().value;
+        if (next) next.isHost = true;
+      }
+      this.broadcast('PLAYER_LEFT', { playerId });
+      return;
+    }
+
+    // Finished or a deliberate leave: just mark offline (seat persists for records).
+    if (this.state.phase === 'game_over' || consented) {
+      p.connection = 'offline';
+      this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
+      return;
+    }
+
+    // Unexpected drop mid-game: hold the seat through a grace window.
+    p.connection = 'reconnecting';
+    this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'reconnecting' });
+    try {
+      await this.allowReconnection(client, GAME_CONFIG.DISCONNECT_GRACE_S);
+      this.playerOf.set(client.sessionId, playerId);
+      p.connection = 'online';
+      this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'online' });
+    } catch {
+      p.connection = 'offline'; // AI takeover lands in a later chunk
+      this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
+    }
   }
 
   // ── command dispatch ────────────────────────────────────────

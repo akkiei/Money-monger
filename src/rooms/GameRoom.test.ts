@@ -183,4 +183,38 @@ describe('GameRoom (WS)', () => {
     await guest.leave();
     await host.leave();
   });
+
+  it('a dropped player rejoins with their token; a wrong token is rejected', async () => {
+    const host = await colyseus.sdk.create('game_room', { code: 'RJON', playerId: 'p1', name: 'P1' });
+    await host.waitForMessage('JOINED');
+    const guest = await colyseus.sdk.join('game_room', { code: 'RJON', playerId: 'p2', name: 'P2' });
+    const token2 = (await guest.waitForMessage('JOINED')).reconnectToken;
+
+    host.send('START_GAME', { requestId: 's' });
+    await delay(100);
+    const server = colyseus.getRoomById(host.roomId) as { state: GameState };
+    assert.equal(server.state.phase as string, 'playing');
+
+    await guest.leave(); // deliberate drop → seat held, connection offline
+    await delay(50);
+    assert.equal(server.state.players.has('p2'), true);
+
+    // wrong token cannot reclaim the seat
+    await assert.rejects(() =>
+      colyseus.sdk.join('game_room', { code: 'RJON', playerId: 'p2', reconnectToken: 'nope' }),
+    );
+
+    // the correct token rejoins and goes back online
+    const rejoined = await colyseus.sdk.join('game_room', {
+      code: 'RJON',
+      playerId: 'p2',
+      reconnectToken: token2,
+    });
+    assert.equal((await rejoined.waitForMessage('JOINED')).playerId, 'p2');
+    await delay(50);
+    assert.equal(server.state.players.get('p2')!.connection, 'online');
+
+    await rejoined.leave();
+    await host.leave();
+  });
 });
