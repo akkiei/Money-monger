@@ -10,8 +10,10 @@
  * auction-reveal for animation. DB snapshots + turn/auction timers land in
  * Phase 3 alongside the lobby + reconnection work.
  */
+import { randomUUID } from 'crypto';
 import { Client, Room } from 'colyseus';
 import { GAME_CONFIG } from '../config/config';
+import { generateRoomCode, isValidRoomCode } from '../shared/codes';
 import type { Command, CommandPayloads, ErrorCode } from '../shared/types';
 import { GameState } from '../state/schema';
 import {
@@ -59,11 +61,15 @@ interface JoinOptions {
 export class GameRoom extends Room<GameState> {
   private seen = new Map<string, Set<string>>(); // sessionId → handled requestIds
   private playerOf = new Map<string, string>(); // sessionId → playerId
+  private tokens = new Map<string, string>(); // playerId → secret reconnect token
 
   onCreate(options: JoinOptions = {}): void {
     this.setState(
       createInitialState({
-        code: options.code ?? this.roomId.slice(0, 4).toUpperCase(),
+        code:
+          options.code && isValidRoomCode(options.code)
+            ? options.code
+            : generateRoomCode(),
         config: {
           maxRounds: options.maxRounds ?? GAME_CONFIG.DEFAULT_MAX_ROUNDS,
           countryId: options.countryId ?? 'india',
@@ -93,6 +99,13 @@ export class GameRoom extends Room<GameState> {
     );
     this.playerOf.set(client.sessionId, playerId);
     this.seen.set(client.sessionId, new Set());
+
+    // Issue the secret per-game reconnect token; the client persists it as part
+    // of the active-game pointer { code, playerId, reconnectToken }.
+    const token = this.tokens.get(playerId) ?? randomUUID();
+    this.tokens.set(playerId, token);
+    client.send('JOINED', { playerId, code: this.state.code, reconnectToken: token });
+
     this.broadcast('PLAYER_JOINED', { playerId, name: options.name ?? 'Player' });
   }
 

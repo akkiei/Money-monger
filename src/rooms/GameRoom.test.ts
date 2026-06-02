@@ -23,7 +23,7 @@ let colyseus: ColyseusTestServer;
 before(async () => {
   colyseus = await boot({
     initializeGameServer: (gameServer) => {
-      gameServer.define('game_room', GameRoom);
+      gameServer.define('game_room', GameRoom).filterBy(['code']);
     },
   });
 });
@@ -166,5 +166,21 @@ describe('GameRoom (WS)', () => {
     assert.ok(steps < 4000, 'game terminated within step budget');
     assert.equal(room.state.phase as string, 'game_over');
     for (const p of room.state.players.values()) assert.ok(p.cash >= 0);
+  });
+
+  it('filterBy routes a guest to the host room by code and issues a token', async () => {
+    const host = await colyseus.sdk.create('game_room', { code: 'WXYZ', playerId: 'p1', name: 'P1' });
+    const joined = await host.waitForMessage('JOINED');
+    assert.equal(joined.code, 'WXYZ');
+    assert.ok(typeof joined.reconnectToken === 'string' && joined.reconnectToken.length > 0);
+
+    const guest = await colyseus.sdk.join('game_room', { code: 'WXYZ', playerId: 'p2', name: 'P2' });
+    assert.equal(guest.roomId, host.roomId); // routed to the same room by code
+
+    // an unknown code matches no room
+    await assert.rejects(() => colyseus.sdk.join('game_room', { code: 'QRST' }));
+
+    await guest.leave();
+    await host.leave();
   });
 });
