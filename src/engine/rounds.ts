@@ -1,18 +1,17 @@
 /**
  * engine/rounds.ts
- * Round-limit, continue-vote, win conditions, and tie-breaks
- * (TECH_SPEC §7.11). Round counting itself happens in turn.advanceTurn; this
- * module decides what to do at a round boundary and how the game ends.
+ * Round-limit, continue-vote, win conditions, tie-breaks (TECH_SPEC §7.11).
+ * GameState.maxRounds === -1 means Unlimited.
  */
 import { BOARD_CONFIG, type BoardConfig } from '../config/board.config';
 import { GAME_CONFIG } from '../config/config';
 import type {
-  GameState,
   PlayerId,
   StandingRow,
   VoteChoice,
   WinReason,
 } from '../shared/types';
+import { ContinueVote, type GameState } from '../state/schema';
 import { buildingsOwned, propertiesOwned } from './board';
 import { computeStandings } from './networth';
 import { activePlayers } from './raisefunds';
@@ -31,16 +30,9 @@ export function isLastStanding(state: GameState): boolean {
 }
 
 export function atRoundLimit(state: GameState): boolean {
-  const max = state.config.maxRounds;
-  return max !== null && state.round > max;
+  return state.maxRounds >= 0 && state.round > state.maxRounds;
 }
 
-/**
- * Call after a turn ends (or after a bankruptcy). Returns:
- *   • a GameOverResult if the game ends now (last player standing),
- *   • 'vote' if the round limit triggers a continue-vote,
- *   • null to keep playing.
- */
 export function checkProgress(
   state: GameState,
   config: BoardConfig = BOARD_CONFIG,
@@ -52,7 +44,7 @@ export function checkProgress(
 
 export function startContinueVote(state: GameState): void {
   state.phase = 'round_vote';
-  state.pendingVote = { endsAt: 0, votes: {} };
+  state.pendingVote = new ContinueVote();
 }
 
 export function castVote(
@@ -62,16 +54,11 @@ export function castVote(
 ): ActionResult {
   const v = state.pendingVote;
   if (!v) return fail('ILLEGAL_ACTION');
-  if (state.players[playerId]?.status !== 'active') return fail('ILLEGAL_ACTION');
-  v.votes[playerId] = choice;
+  if (state.players.get(playerId)?.status !== 'active') return fail('ILLEGAL_ACTION');
+  v.votes.set(playerId, choice);
   return OK;
 }
 
-/**
- * Resolve the continue-vote. Majority 'continue' wins; ties, no-votes, and
- * disconnects count as End (the game always terminates). Continue → extend the
- * round limit and resume; otherwise game over by net worth.
- */
 export function resolveVote(
   state: GameState,
   config: BoardConfig = BOARD_CONFIG,
@@ -79,29 +66,20 @@ export function resolveVote(
   const v = state.pendingVote;
   const actives = activePlayers(state);
   const continueVotes = v
-    ? actives.filter((id) => v.votes[id] === 'continue').length
+    ? actives.filter((id) => v.votes.get(id) === 'continue').length
     : 0;
   const majority = continueVotes * 2 > actives.length;
 
-  delete state.pendingVote;
+  state.pendingVote = undefined;
 
   if (majority) {
-    if (state.config.maxRounds !== null) {
-      state.config.maxRounds += GAME_CONFIG.CONTINUE_INCREMENT_N;
-    }
+    if (state.maxRounds >= 0) state.maxRounds += GAME_CONFIG.CONTINUE_INCREMENT_N;
     state.phase = 'playing';
     return null;
   }
   return determineWinner(state, 'net_worth_limit', config);
 }
 
-/**
- * Decide the winner and finalize the game.
- *  • last_standing → the sole remaining active player.
- *  • net_worth_limit → top of the standings; a full tie at the top
- *    (net worth, cash, properties, buildings all equal) is broken by a
- *    seeded coin flip.
- */
 export function determineWinner(
   state: GameState,
   reason: WinReason,
@@ -119,13 +97,12 @@ export function determineWinner(
 
   if (standings.length >= 2) {
     const [a, b] = standings;
-    const pa = state.players[a.playerId];
-    const pb = state.players[b.playerId];
+    const pa = state.players.get(a.playerId)!;
+    const pb = state.players.get(b.playerId)!;
     const fullTie =
       a.netWorth === b.netWorth &&
       pa.cash === pb.cash &&
-      propertiesOwned(state, a.playerId, config) ===
-        propertiesOwned(state, b.playerId, config) &&
+      propertiesOwned(state, a.playerId, config) === propertiesOwned(state, b.playerId, config) &&
       buildingsOwned(state, a.playerId) === buildingsOwned(state, b.playerId);
     if (fullTie) {
       winnerId = coinFlip(state) ? a.playerId : b.playerId;

@@ -54,72 +54,9 @@ export type CardDeck = "govt_notice" | "govt_grant";
 export type AuditChoice = "pay" | "card" | "wait";
 export type VoteChoice = "continue" | "end";
 
-// ─── Runtime entities (logical; mirrored as @colyseus/schema in Phase 2) ──
-export interface AuditState {
-  turnsLeft: number;
-  doubleAttempts: number;
-}
-
-export interface Player {
-  id: PlayerId;
-  name: string; // per-seat name, entered on join
-  color: TokenColor | ""; // '' until picked in the waiting room
-  isAI: boolean;
-  isHost: boolean;
-  cash: number;
-  position: TileIndex;
-  status: PlayerStatus;
-  connection: ConnectionStatus;
-  clearanceCards: number; // held Audit Clearance cards (a count; not secret)
-  pendingDiscount: boolean; // one-time 50% off next purchase (PROPERTY_DISCOUNT)
-  audit?: AuditState; // present only while under audit
-}
-
-export interface Deed {
-  tileIndex: TileIndex;
-  ownerId: PlayerId | null; // null = owned by the bank
-  buildings: 0 | 1 | 2 | 3 | 4; // 4 = HQ
-  mortgaged: boolean;
-}
-
-// ─── Pending sub-states ───────────────────────────────────────
-// Sealed-bid auction: bid AMOUNTS are NOT here — they live in server-only
-// room memory and are revealed via the AUCTION_WON event.
-export interface SealedAuction {
-  tileIndex: TileIndex;
-  endsAt: number; // epoch ms
-  eligibleIds: PlayerId[];
-  submittedIds: PlayerId[]; // who has submitted (status only)
-}
-
-export interface ContinueVote {
-  endsAt: number;
-  votes: Record<PlayerId, VoteChoice>; // public tally
-}
-
-export interface PendingPurchase {
-  tileIndex: TileIndex;
-  playerId: PlayerId;
-}
-
-export interface PendingRaise {
-  playerId: PlayerId;
-  amount: number; // total owed
-  creditorId: PlayerId | null; // null = owed to the bank
-}
-
-// ─── Feed (structured; the client composes display text) ──────
-export interface FeedEntry {
-  type: EventType;
-  ts: number;
-  actorId?: PlayerId;
-  targetId?: PlayerId;
-  amount?: number;
-  tileIndex?: TileIndex;
-}
-
 // ─── Host-selected config knobs (MVP) ─────────────────────────
-// Defaults come from config.ts / board.config.ts; these are the overrides.
+// The SET_CONFIG command payload. Defaults come from config.ts / board.config.ts.
+// The live GameState (see src/state/schema.ts) flattens these onto itself.
 export interface GameConfigKnobs {
   maxRounds: number | null; // null = Unlimited
   countryId: string;
@@ -127,38 +64,9 @@ export interface GameConfigKnobs {
   themeId: string;
 }
 
-// ─── GameState (logical; synced subset = @colyseus/schema in Phase 2) ──
-export interface GameState {
-  code: string;
-  config: GameConfigKnobs;
-  phase: GamePhase;
-  round: number;
-  turnOrder: PlayerId[];
-  turnIndex: number;
-  roundAnchor: PlayerId;
-  turnEndsAt: number; // epoch ms; drives the turn-timer ring
-  players: Record<PlayerId, Player>;
-  deeds: Record<string, Deed>; // keyed by String(tileIndex)
-  feed: FeedEntry[]; // bounded last-N (full log → snapshots/matches)
-  pendingAuction?: SealedAuction;
-  pendingVote?: ContinueVote;
-  pendingPurchase?: PendingPurchase;
-  pendingRaise?: PendingRaise;
-  // ── server-only (NOT synced to clients; included in snapshots) ──
-  rngSeed: string;
-  rngCursor: number;
-  decks: { govt_notice: string[]; govt_grant: string[] }; // card ids in draw order
-  turnDoubles: number; // consecutive doubles in the current turn
-  awaitingRoll: boolean; // active player may roll (turn start, or after doubles)
-  rollAgain: boolean; // last roll was a non-terminal double → roll again after resolving
-  extraTurnPending: boolean; // EXTRA_TURN card → active player goes again
-  // PAY_TO_ALL the active player couldn't afford up-front: recipients credited
-  // once they finish raising funds (RAISE_FUNDS_DONE).
-  pendingDistribution?: { recipients: PlayerId[]; amount: number };
-  // Sealed auction bid amounts — server-only, NEVER synced; revealed via the
-  // AUCTION_WON broadcast. `pendingAuction.submittedIds` is the public part.
-  auctionBids?: Record<PlayerId, number>;
-}
+// NOTE: the runtime entities (GameState, Player, Deed, AuditState, SealedAuction,
+// ContinueVote, PendingPurchase, PendingRaise, FeedEntry) are @colyseus/schema
+// classes in src/state/schema.ts — the engine mutates those instances directly.
 
 // ═══════════════════════════════════════════════════════════════
 // PROTOCOL — Commands (client → server)

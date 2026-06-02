@@ -1,51 +1,51 @@
 /**
  * engine/audit.ts
- * The audit mechanic (jail replacement, TECH_SPEC §7.8). A player is sent to
- * the audit tile and is "under audit" for up to `auditRules.turns`. Each of
- * their turns they may pay, use a clearance card, wait, or roll for doubles.
+ * The audit mechanic / jail replacement (TECH_SPEC §7.8).
  */
 import { BOARD_CONFIG, type BoardConfig } from '../config/board.config';
-import type { AuditChoice, GameState, PlayerId } from '../shared/types';
+import type { AuditChoice, PlayerId } from '../shared/types';
+import { AuditState, type GameState } from '../state/schema';
 import { auditTileIndex } from './board';
 import { bankCharge } from './banker';
 import { fail, OK, type ActionResult } from './result';
 
 export function isUnderAudit(state: GameState, playerId: PlayerId): boolean {
-  return Boolean(state.players[playerId]?.audit);
+  return Boolean(state.players.get(playerId)?.audit);
 }
 
-// Send a player to the audit tile and start the audit clock (no rent change;
-// they still collect rent while audited — that's handled elsewhere).
 export function applyAudit(
   state: GameState,
   playerId: PlayerId,
   config: BoardConfig = BOARD_CONFIG,
 ): void {
-  const p = state.players[playerId];
+  const p = state.players.get(playerId);
   if (!p) return;
   p.position = auditTileIndex(config);
-  p.audit = { turnsLeft: config.auditRules.turns, doubleAttempts: 0 };
+  const a = new AuditState();
+  a.turnsLeft = config.auditRules.turns;
+  a.doubleAttempts = 0;
+  p.audit = a;
 }
 
 export function clearAudit(state: GameState, playerId: PlayerId): void {
-  const p = state.players[playerId];
-  if (p && p.audit) delete p.audit;
+  const p = state.players.get(playerId);
+  if (p && p.audit) p.audit = undefined;
 }
 
-// RESOLVE_AUDIT: pay (settle), card (use clearance), or wait (sit out a turn).
 export function resolveAudit(
   state: GameState,
   playerId: PlayerId,
   choice: AuditChoice,
   config: BoardConfig = BOARD_CONFIG,
 ): ActionResult {
-  const p = state.players[playerId];
+  const p = state.players.get(playerId);
   if (!p || !p.audit) return fail('ILLEGAL_ACTION');
 
   switch (choice) {
     case 'pay': {
-      const res = bankCharge(state, playerId, config.auditRules.settleCost);
-      if (!res.ok) return fail('INSUFFICIENT_FUNDS'); // paying is optional
+      if (!bankCharge(state, playerId, config.auditRules.settleCost).ok) {
+        return fail('INSUFFICIENT_FUNDS');
+      }
       clearAudit(state, playerId);
       return OK;
     }
@@ -57,7 +57,7 @@ export function resolveAudit(
     }
     case 'wait': {
       p.audit.turnsLeft -= 1;
-      if (p.audit.turnsLeft <= 0) clearAudit(state, playerId); // auto-release
+      if (p.audit.turnsLeft <= 0) clearAudit(state, playerId);
       return OK;
     }
     default:
@@ -66,19 +66,17 @@ export function resolveAudit(
 }
 
 export interface AuditRollOutcome {
-  released: boolean; // cleared via doubles → caller should move the player that roll
-  autoReleased: boolean; // ran out of attempts/turns → freed without moving
+  released: boolean;
+  autoReleased: boolean;
 }
 
-// Called by the turn loop when an audited player rolls. Doubles → freed and the
-// player moves that roll; otherwise the attempt is wasted (and may auto-release).
 export function registerAuditRoll(
   state: GameState,
   playerId: PlayerId,
   isDoubles: boolean,
   config: BoardConfig = BOARD_CONFIG,
 ): AuditRollOutcome {
-  const p = state.players[playerId];
+  const p = state.players.get(playerId);
   if (!p || !p.audit) return { released: false, autoReleased: false };
 
   if (isDoubles) {

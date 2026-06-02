@@ -1,13 +1,12 @@
 /**
  * engine/auction.ts
- * Sealed-bid auction (TECH_SPEC §7.10). Triggered when a player passes on a
- * purchase (or bankrupt-to-bank assets return). Every active player submits one
- * private bid; amounts live in `state.auctionBids` (server-only, never synced)
- * while `pendingAuction.submittedIds` is the public "who has bid" status. On
- * reveal the highest bid wins; ties broken by seeded RNG.
+ * Sealed-bid auction (TECH_SPEC §7.10). Bid amounts live in `state.auctionBids`
+ * (server-only, never synced); `pendingAuction.submittedIds` is the public part.
  */
+import { ArraySchema } from '@colyseus/schema';
 import { BOARD_CONFIG, type BoardConfig } from '../config/board.config';
-import type { GameState, PlayerId, TileIndex } from '../shared/types';
+import type { PlayerId, TileIndex } from '../shared/types';
+import { SealedAuction, type GameState } from '../state/schema';
 import { getTile } from './board';
 import { BANK, bankTransfer } from './banker';
 import { activePlayers } from './raisefunds';
@@ -24,13 +23,13 @@ export function startAuction(
   tileIndex: TileIndex,
   _config: BoardConfig = BOARD_CONFIG,
 ): void {
+  const a = new SealedAuction();
+  a.tileIndex = tileIndex;
+  a.endsAt = 0; // real timer set by the room (Phase 3)
+  a.eligibleIds = new ArraySchema<string>(...activePlayers(state));
+  a.submittedIds = new ArraySchema<string>();
+  state.pendingAuction = a;
   state.phase = 'auction';
-  state.pendingAuction = {
-    tileIndex,
-    endsAt: 0, // real timer set by the room (Phase 3)
-    eligibleIds: activePlayers(state),
-    submittedIds: [],
-  };
   state.auctionBids = {};
 }
 
@@ -44,7 +43,7 @@ export function submitBid(
   if (!a) return fail('ILLEGAL_ACTION');
   if (!a.eligibleIds.includes(playerId)) return fail('ILLEGAL_ACTION');
   if (a.submittedIds.includes(playerId)) return fail('ILLEGAL_ACTION');
-  const p = state.players[playerId];
+  const p = state.players.get(playerId);
   if (!p) return fail('BAD_REQUEST');
   if (amount < minBid(config, a.tileIndex) || amount > p.cash) {
     return fail('INSUFFICIENT_FUNDS');
@@ -54,7 +53,6 @@ export function submitBid(
   return OK;
 }
 
-// Decline to bid (counts as submitted, no amount).
 export function fold(state: GameState, playerId: PlayerId): ActionResult {
   const a = state.pendingAuction;
   if (!a) return fail('ILLEGAL_ACTION');
@@ -75,18 +73,13 @@ export interface AuctionResult {
   allBids: { playerId: PlayerId; amount: number }[];
 }
 
-// Reveal + award. Resumes the passer's turn (no raise-funds possible — bids are
-// capped at the bidder's cash).
 export function resolveAuction(
   state: GameState,
   _config: BoardConfig = BOARD_CONFIG,
 ): AuctionResult {
   const a = state.pendingAuction;
   const bids = state.auctionBids ?? {};
-  const allBids = Object.entries(bids).map(([playerId, amount]) => ({
-    playerId,
-    amount,
-  }));
+  const allBids = Object.entries(bids).map(([playerId, amount]) => ({ playerId, amount }));
 
   let winnerId: PlayerId | null = null;
   let amount = 0;
@@ -101,20 +94,15 @@ export function resolveAuction(
     amount = max;
     bankTransfer(state, winnerId, BANK, amount);
     if (a) {
-      const deed = state.deeds[String(a.tileIndex)];
+      const deed = state.deeds.get(String(a.tileIndex));
       if (deed) deed.ownerId = winnerId;
     }
   }
 
-  delete state.pendingAuction;
-  delete state.auctionBids;
+  state.pendingAuction = undefined;
+  state.auctionBids = undefined;
   state.phase = 'playing';
-  state.awaitingRoll = state.rollAgain; // resume the passer's turn
+  state.awaitingRoll = state.rollAgain;
 
-  return {
-    winnerId,
-    amount,
-    tie,
-    allBids: allBids.sort((x, y) => y.amount - x.amount),
-  };
+  return { winnerId, amount, tie, allBids: allBids.sort((x, y) => y.amount - x.amount) };
 }

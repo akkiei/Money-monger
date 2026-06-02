@@ -7,14 +7,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { ArraySchema } from '@colyseus/schema';
 import { BOARD_CONFIG, type CardDef } from '../config/board.config';
 import { GAME_CONFIG } from '../config/config';
-import type {
-  CardDeck,
-  GameConfigKnobs,
-  GameState,
-  PlayerId,
-} from '../shared/types';
+import type { CardDeck, GameConfigKnobs, PlayerId } from '../shared/types';
+import { PendingPurchase, type GameState } from '../state/schema';
 import { createInitialState, startGame, activePlayerId, type SeatInput } from './state';
 import { valueAt, rollDice, shuffle } from './rng';
 import { BANK, bankTransfer, bankPay } from './banker';
@@ -85,9 +82,9 @@ function game(n = 2, maxRounds: number | null = 20, startingCash = 1500): GameSt
     seats: seats(n),
     rngSeed: 'unit-seed',
   });
-  s.turnOrder = Object.keys(s.players);
+  s.turnOrder = new ArraySchema<string>(...s.players.keys());
   s.turnIndex = 0;
-  s.roundAnchor = s.turnOrder[0];
+  s.roundAnchor = s.turnOrder[0] ?? '';
   s.round = 1;
   s.phase = 'playing';
   s.awaitingRoll = true;
@@ -109,7 +106,7 @@ function doublesCursor(seed: string): number {
   throw new Error('no doubles cursor found');
 }
 function give(s: GameState, playerId: PlayerId, indices: number[]): void {
-  for (const i of indices) s.deeds[String(i)].ownerId = playerId;
+  for (const i of indices) s.deeds.get(String(i))!.ownerId = playerId;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -138,9 +135,9 @@ describe('state setup', () => {
     const ownable = BOARD_CONFIG.tiles.filter(
       (t) => t.type === 'property' || t.type === 'utility',
     ).length;
-    assert.equal(Object.keys(s.deeds).length, ownable);
-    assert.ok(Object.values(s.deeds).every((d) => d.ownerId === null));
-    assert.ok(Object.values(s.players).every((p) => p.cash === 1500));
+    assert.equal(s.deeds.size, ownable);
+    assert.ok([...s.deeds.values()].every((d) => d.ownerId === ''));
+    assert.ok([...s.players.values()].every((p) => p.cash === 1500));
   });
   it('startGame randomizes order, sets anchor and round', () => {
     const s = createInitialState({ code: 'T', config: knobs(), seats: seats(4), rngSeed: 'seedz' });
@@ -156,20 +153,20 @@ describe('state setup', () => {
 describe('banker', () => {
   it('is atomic on shortfall — nothing mutates', () => {
     const s = game(2);
-    s.players.p1.cash = 50;
+    s.players.get('p1')!.cash = 50;
     const res = bankTransfer(s, 'p1', BANK, 100);
     assert.deepEqual(res, { ok: false, shortfall: 50 });
-    assert.equal(s.players.p1.cash, 50);
+    assert.equal(s.players.get('p1')!.cash, 50);
   });
   it('moves cash player→player and the bank is infinite', () => {
     const s = game(2);
-    s.players.p1.cash = 200;
-    s.players.p2.cash = 0;
+    s.players.get('p1')!.cash = 200;
+    s.players.get('p2')!.cash = 0;
     assert.ok(bankTransfer(s, 'p1', 'p2', 120).ok);
-    assert.equal(s.players.p1.cash, 80);
-    assert.equal(s.players.p2.cash, 120);
+    assert.equal(s.players.get('p1')!.cash, 80);
+    assert.equal(s.players.get('p2')!.cash, 120);
     bankPay(s, 'p1', 1_000_000);
-    assert.equal(s.players.p1.cash, 1_000_080);
+    assert.equal(s.players.get('p1')!.cash, 1_000_080);
   });
 });
 
@@ -187,13 +184,13 @@ describe('rent', () => {
   it('uses the ladder for built tiles', () => {
     const s = game(2);
     give(s, 'p1', [1, 5, 7]);
-    s.deeds['1'].buildings = 2; // rentLadder[2] = 30
+    s.deeds.get('1')!.buildings = 2; // rentLadder[2] = 30
     assert.equal(computeRent(s, 1, 7), 30);
   });
   it('mortgaged tiles charge no rent', () => {
     const s = game(2);
     give(s, 'p1', [1]);
-    s.deeds['1'].mortgaged = true;
+    s.deeds.get('1')!.mortgaged = true;
     assert.equal(computeRent(s, 1, 7), 0);
   });
   it('utilities use the dice multiplier (one vs both)', () => {
@@ -208,19 +205,19 @@ describe('rent', () => {
 describe('property actions', () => {
   it('buys a tile, debiting the price; discount halves it', () => {
     const s = game(2);
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.cash = 1000;
     assert.ok(buyProperty(s, 'p1', 1).ok); // price 60
-    assert.equal(s.deeds['1'].ownerId, 'p1');
-    assert.equal(s.players.p1.cash, 940);
+    assert.equal(s.deeds.get('1')!.ownerId, 'p1');
+    assert.equal(s.players.get('p1')!.cash, 940);
 
-    s.players.p1.pendingDiscount = true;
+    s.players.get('p1')!.pendingDiscount = true;
     assert.ok(buyProperty(s, 'p1', 5).ok); // price 60 → 30
-    assert.equal(s.players.p1.cash, 910);
-    assert.equal(s.players.p1.pendingDiscount, false);
+    assert.equal(s.players.get('p1')!.cash, 910);
+    assert.equal(s.players.get('p1')!.pendingDiscount, false);
   });
   it('enforces monopoly + even-build', () => {
     const s = game(2);
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.cash = 1000;
     give(s, 'p1', [1]);
     assert.ok(!buildHouse(s, 'p1', 1).ok); // no monopoly
     give(s, 'p1', [5, 7]);
@@ -229,33 +226,33 @@ describe('property actions', () => {
     assert.ok(buildHouse(s, 'p1', 5).ok);
     assert.ok(buildHouse(s, 'p1', 7).ok);
     assert.ok(buildHouse(s, 'p1', 1).ok); // now level 2 allowed
-    assert.equal(s.deeds['1'].buildings, 2);
+    assert.equal(s.deeds.get('1')!.buildings, 2);
   });
   it('sell refunds 50% and respects even-sell', () => {
     const s = game(2);
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.cash = 1000;
     give(s, 'p1', [1, 5, 7]);
     for (const i of [1, 5, 7]) buildHouse(s, 'p1', i); // each at 1, cost 50
-    const before = s.players.p1.cash;
+    const before = s.players.get('p1')!.cash;
     assert.ok(sellBuilding(s, 'p1', 1).ok); // refund 25
-    assert.equal(s.players.p1.cash, before + 25);
+    assert.equal(s.players.get('p1')!.cash, before + 25);
     assert.ok(sellBuilding(s, 'p1', 5).ok); // 5 is now at the district max → allowed
   });
   it('mortgage pays out and blocks rent; unmortgage costs 1.10x', () => {
     const s = game(2);
     give(s, 'p1', [1]);
-    s.players.p1.cash = 0;
+    s.players.get('p1')!.cash = 0;
     assert.ok(mortgage(s, 'p1', 1).ok); // mortgageValue 30 → cash 30
-    assert.equal(s.players.p1.cash, 30);
+    assert.equal(s.players.get('p1')!.cash, 30);
     assert.equal(computeRent(s, 1, 7), 0);
-    s.players.p1.cash = 100; // ensure the unmortgage cost is affordable
+    s.players.get('p1')!.cash = 100; // ensure the unmortgage cost is affordable
     assert.ok(unmortgage(s, 'p1', 1).ok); // ceil(30 * 1.10) = 33
-    assert.equal(s.players.p1.cash, 100 - 33);
-    assert.equal(s.deeds['1'].mortgaged, false);
+    assert.equal(s.players.get('p1')!.cash, 100 - 33);
+    assert.equal(s.deeds.get('1')!.mortgaged, false);
   });
   it('cannot mortgage a tile that still has buildings', () => {
     const s = game(2);
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.cash = 1000;
     give(s, 'p1', [1, 5, 7]);
     buildHouse(s, 'p1', 1);
     assert.ok(!mortgage(s, 'p1', 1).ok);
@@ -267,23 +264,23 @@ describe('audit', () => {
     const s = game(2);
     applyAudit(s, 'p1');
     const auditIdx = BOARD_CONFIG.tiles.find((t) => t.type === 'audit')!.index;
-    assert.equal(s.players.p1.position, auditIdx);
-    assert.equal(s.players.p1.audit?.turnsLeft, BOARD_CONFIG.auditRules.turns);
+    assert.equal(s.players.get('p1')!.position, auditIdx);
+    assert.equal(s.players.get('p1')!.audit?.turnsLeft, BOARD_CONFIG.auditRules.turns);
   });
   it('pay settles and clears the audit', () => {
     const s = game(2);
     applyAudit(s, 'p1');
-    s.players.p1.cash = 500;
+    s.players.get('p1')!.cash = 500;
     assert.ok(resolveAudit(s, 'p1', 'pay').ok);
-    assert.equal(s.players.p1.cash, 500 - BOARD_CONFIG.auditRules.settleCost);
+    assert.equal(s.players.get('p1')!.cash, 500 - BOARD_CONFIG.auditRules.settleCost);
     assert.ok(!isUnderAudit(s, 'p1'));
   });
   it('clearance card frees without payment', () => {
     const s = game(2);
     applyAudit(s, 'p1');
-    s.players.p1.clearanceCards = 1;
+    s.players.get('p1')!.clearanceCards = 1;
     assert.ok(resolveAudit(s, 'p1', 'card').ok);
-    assert.equal(s.players.p1.clearanceCards, 0);
+    assert.equal(s.players.get('p1')!.clearanceCards, 0);
     assert.ok(!isUnderAudit(s, 'p1'));
   });
   it('wait auto-releases after the configured turns', () => {
@@ -310,15 +307,15 @@ describe('audit', () => {
 describe('cards', () => {
   it('COLLECT_FIXED / PAY_FIXED move cash', () => {
     const s = game(2);
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.cash = 1000;
     applyCardEffect(s, 'p1', findCard('gn_collect_100'));
-    assert.equal(s.players.p1.cash, 1100);
+    assert.equal(s.players.get('p1')!.cash, 1100);
     applyCardEffect(s, 'p1', findCard('gn_pay_150'));
-    assert.equal(s.players.p1.cash, 950);
+    assert.equal(s.players.get('p1')!.cash, 950);
   });
   it('PAY_FIXED a poor player can not cover → pendingRaise', () => {
     const s = game(2);
-    s.players.p1.cash = 10; // active player p1
+    s.players.get('p1')!.cash = 10; // active player p1
     const out = applyCardEffect(s, 'p1', findCard('gn_pay_150'));
     assert.ok(out.raiseFunds);
     assert.equal(s.pendingRaise?.playerId, 'p1');
@@ -326,51 +323,51 @@ describe('cards', () => {
   it('GET_AUDIT_CLEARANCE, EXTRA_TURN, PROPERTY_DISCOUNT set flags', () => {
     const s = game(2);
     applyCardEffect(s, 'p1', findCard('gn_clearance_card'));
-    assert.equal(s.players.p1.clearanceCards, 1);
+    assert.equal(s.players.get('p1')!.clearanceCards, 1);
     applyCardEffect(s, 'p1', findCard('gn_extra_turn'));
     assert.equal(s.extraTurnPending, true);
     applyCardEffect(s, 'p1', findCard('gg_property_discount'));
-    assert.equal(s.players.p1.pendingDiscount, true);
+    assert.equal(s.players.get('p1')!.pendingDiscount, true);
   });
   it('COLLECT_FROM_ALL collects from every opponent', () => {
     const s = game(3);
     applyCardEffect(s, 'p1', findCard('gg_collect_from_all')); // 50 each
-    assert.equal(s.players.p1.cash, 1500 + 100);
-    assert.equal(s.players.p2.cash, 1450);
-    assert.equal(s.players.p3.cash, 1450);
+    assert.equal(s.players.get('p1')!.cash, 1500 + 100);
+    assert.equal(s.players.get('p2')!.cash, 1450);
+    assert.equal(s.players.get('p3')!.cash, 1450);
   });
   it('PAY_TO_ALL pays every opponent; if short, defers distribution', () => {
     const s = game(3);
     applyCardEffect(s, 'p1', findCard('gg_pay_to_all')); // 50 each
-    assert.equal(s.players.p1.cash, 1400);
-    assert.equal(s.players.p2.cash, 1550);
+    assert.equal(s.players.get('p1')!.cash, 1400);
+    assert.equal(s.players.get('p2')!.cash, 1550);
 
     const s2 = game(3);
-    s2.players.p1.cash = 10; // can't cover 100
+    s2.players.get('p1')!.cash = 10; // can't cover 100
     const out = applyCardEffect(s2, 'p1', findCard('gg_pay_to_all'));
     assert.ok(out.raiseFunds);
     assert.equal(s2.pendingRaise?.amount, 100);
     assert.ok(s2.pendingDistribution);
     // raise funds then complete → opponents credited
-    s2.players.p1.cash = 100;
+    s2.players.get('p1')!.cash = 100;
     raiseFundsDone(s2);
-    assert.equal(s2.players.p2.cash, 1550);
-    assert.equal(s2.players.p3.cash, 1550);
+    assert.equal(s2.players.get('p2')!.cash, 1550);
+    assert.equal(s2.players.get('p3')!.cash, 1550);
   });
   it('COLLECT_PER_PLAYER scales with active players', () => {
     const s = game(4);
     applyCardEffect(s, 'p1', findCard('gg_collect_per_player')); // 40 * 4
-    assert.equal(s.players.p1.cash, 1500 + 160);
+    assert.equal(s.players.get('p1')!.cash, 1500 + 160);
   });
   it('PAY_PER_BUILDING charges per tower and HQ', () => {
     const s = game(2);
-    s.players.p1.cash = 5000;
+    s.players.get('p1')!.cash = 5000;
     give(s, 'p1', [1, 5, 7]);
-    s.deeds['1'].buildings = 2; // 2 towers
-    s.deeds['5'].buildings = 4; // HQ
-    const before = s.players.p1.cash;
+    s.deeds.get('1')!.buildings = 2; // 2 towers
+    s.deeds.get('5')!.buildings = 4; // HQ
+    const before = s.players.get('p1')!.cash;
     applyCardEffect(s, 'p1', findCard('gg_pay_per_building')); // tower 40, hq 115
-    assert.equal(before - s.players.p1.cash, 2 * 40 + 1 * 115);
+    assert.equal(before - s.players.get('p1')!.cash, 2 * 40 + 1 * 115);
   });
   it('MOVE_TO_TILE / move-to-audit return follow-ups', () => {
     const s = game(2);
@@ -384,7 +381,7 @@ describe('cards', () => {
     const s = game(2);
     give(s, 'p1', [1, 5, 7]);
     applyCardEffect(s, 'p1', findCard('gg_free_build'));
-    const total = [1, 5, 7].reduce((n, i) => n + s.deeds[String(i)].buildings, 0);
+    const total = [1, 5, 7].reduce((n, i) => n + s.deeds.get(String(i))!.buildings, 0);
     assert.equal(total, 1);
   });
   it('drawn cards return to the bottom (except clearance)', () => {
@@ -399,13 +396,13 @@ describe('cards', () => {
 describe('turn loop', () => {
   it('roll moves the player by the dice total', () => {
     const s = game(2);
-    const before = s.players.p1.position;
+    const before = s.players.get('p1')!.position;
     const out = roll(s);
     assert.ok(out.ok && out.dice);
     const expected = (before + out.dice!.total) % BOARD_CONFIG.totalTiles;
     // landing may teleport via a card; only assert when it didn't move-to-tile
     if (!isUnderAudit(s, 'p1') && !s.pendingPurchase) {
-      assert.ok(typeof s.players.p1.position === 'number');
+      assert.ok(typeof s.players.get('p1')!.position === 'number');
     }
     assert.ok(expected >= 0);
   });
@@ -419,12 +416,15 @@ describe('turn loop', () => {
   });
   it('landing on an unowned tile opens a purchase, then PASS auctions it', () => {
     const s = game(2);
-    s.players.p1.position = 0;
-    s.players.p1.cash = 1000;
+    s.players.get('p1')!.position = 0;
+    s.players.get('p1')!.cash = 1000;
     // force landing on tile 1 (property) — set position then resolve via a crafted roll
     // simpler: drive resolveLanding through roll by placing player adjacent is hard;
     // directly set pendingPurchase to exercise decideBuy/decidePass.
-    s.pendingPurchase = { tileIndex: 1, playerId: 'p1' };
+    const pp = new PendingPurchase();
+    pp.tileIndex = 1;
+    pp.playerId = 'p1';
+    s.pendingPurchase = pp;
     assert.ok(decidePass(s).ok);
     assert.equal(s.phase, 'auction');
     assert.equal(s.pendingAuction?.tileIndex, 1);
@@ -458,8 +458,8 @@ describe('auction', () => {
     const res = resolveAuction(s);
     assert.equal(res.winnerId, 'p2');
     assert.equal(res.amount, 120);
-    assert.equal(s.deeds['1'].ownerId, 'p2');
-    assert.equal(s.players.p2.cash, 1500 - 120);
+    assert.equal(s.deeds.get('1')!.ownerId, 'p2');
+    assert.equal(s.players.get('p2')!.cash, 1500 - 120);
     assert.equal(s.phase, 'playing');
   });
   it('no valid bids → tile stays with the bank', () => {
@@ -469,11 +469,11 @@ describe('auction', () => {
     fold(s, 'p2');
     const res = resolveAuction(s);
     assert.equal(res.winnerId, null);
-    assert.equal(s.deeds['1'].ownerId, null);
+    assert.equal(s.deeds.get('1')!.ownerId, '');
   });
   it('rejects a bid above the bidder’s cash', () => {
     const s = game(2);
-    s.players.p1.cash = 50;
+    s.players.get('p1')!.cash = 50;
     startAuction(s, 1);
     assert.ok(!submitBid(s, 'p1', 60).ok); // 60 > cash 50 (also below price? price 60, cash 50)
   });
@@ -482,33 +482,33 @@ describe('auction', () => {
 describe('raise funds & bankruptcy', () => {
   it('active debtor short → pendingRaise; completes after liquidation', () => {
     const s = game(2);
-    s.players.p1.cash = 20;
+    s.players.get('p1')!.cash = 20;
     give(s, 'p1', [1]); // can mortgage for 30
     const r = chargeOrResolve(s, 'p1', 50, 'p2');
     assert.ok(r.raiseFunds);
     assert.equal(s.pendingRaise?.amount, 50);
     mortgage(s, 'p1', 1); // +30 → cash 50
     assert.ok(raiseFundsDone(s).ok);
-    assert.equal(s.players.p2.cash, 1550);
+    assert.equal(s.players.get('p2')!.cash, 1550);
     assert.equal(s.pendingRaise, undefined);
   });
   it('bankruptcy to a creditor transfers deeds (lien carries) and removes from rotation', () => {
     const s = game(3);
     give(s, 'p1', [1, 5]);
-    s.deeds['5'].mortgaged = true;
+    s.deeds.get('5')!.mortgaged = true;
     declareBankruptcy(s, 'p1', 'p2');
-    assert.equal(s.deeds['1'].ownerId, 'p2');
-    assert.equal(s.deeds['5'].ownerId, 'p2');
-    assert.equal(s.deeds['5'].mortgaged, true); // lien carries
-    assert.equal(s.players.p1.status, 'spectator');
+    assert.equal(s.deeds.get('1')!.ownerId, 'p2');
+    assert.equal(s.deeds.get('5')!.ownerId, 'p2');
+    assert.equal(s.deeds.get('5')!.mortgaged, true); // lien carries
+    assert.equal(s.players.get('p1')!.status, 'spectator');
     assert.ok(!s.turnOrder.includes('p1'));
   });
   it('non-active insolvency from a card is auto-resolved', () => {
     const s = game(3);
     // p1 is active and collects from all; p2 is broke with no assets → auto-bankrupt
-    s.players.p2.cash = 10;
+    s.players.get('p2')!.cash = 10;
     applyCardEffect(s, 'p1', findCard('gg_collect_from_all')); // 50 each
-    assert.equal(s.players.p2.status, 'spectator');
+    assert.equal(s.players.get('p2')!.status, 'spectator');
     assert.ok(!s.turnOrder.includes('p2'));
   });
 });
@@ -516,7 +516,7 @@ describe('raise funds & bankruptcy', () => {
 describe('rounds & endgame', () => {
   it('last player standing wins immediately', () => {
     const s = game(2);
-    s.players.p2.status = 'spectator';
+    s.players.get('p2')!.status = 'spectator';
     assert.ok(isLastStanding(s));
     const r = determineWinner(s, 'last_standing');
     assert.equal(r.winnerId, 'p1');
@@ -533,7 +533,7 @@ describe('rounds & endgame', () => {
     const r = resolveVote(s);
     assert.equal(r, null);
     assert.equal(s.phase, 'playing');
-    assert.equal(s.config.maxRounds, 1 + GAME_CONFIG.CONTINUE_INCREMENT_N);
+    assert.equal(s.maxRounds, 1 + GAME_CONFIG.CONTINUE_INCREMENT_N);
   });
   it('vote with no majority ends the game by net worth', () => {
     const s = game(2, 1);
@@ -555,10 +555,10 @@ describe('rounds & endgame', () => {
   });
   it('net worth follows the canonical formula', () => {
     const s = game(2);
-    s.players.p1.cash = 100;
+    s.players.get('p1')!.cash = 100;
     give(s, 'p1', [1]); // price 60
     assert.equal(netWorth(s, 'p1'), 160);
-    s.deeds['1'].mortgaged = true;
+    s.deeds.get('1')!.mortgaged = true;
     assert.equal(netWorth(s, 'p1'), 100 + 30); // ½ price
   });
 });
@@ -567,12 +567,12 @@ describe('rounds & endgame', () => {
 // Full seeded game — imitates real play and asserts invariants.
 // ════════════════════════════════════════════════════════════
 function assertInvariants(s: GameState): void {
-  for (const p of Object.values(s.players)) {
+  for (const p of [...s.players.values()]) {
     assert.ok(p.cash >= 0, `negative cash for ${p.id}`);
     assert.ok(p.position >= 0 && p.position < BOARD_CONFIG.totalTiles);
   }
-  for (const d of Object.values(s.deeds)) {
-    assert.ok(d.ownerId === null || Boolean(s.players[d.ownerId]), 'deed owner valid');
+  for (const d of [...s.deeds.values()]) {
+    assert.ok(d.ownerId === '' || s.players.has(d.ownerId), 'deed owner valid');
     assert.ok(d.buildings >= 0 && d.buildings <= 4);
   }
 }
@@ -595,7 +595,7 @@ function playToCompletion(s: GameState, maxSteps = 20000): void {
       const min = 'price' in tile ? (tile as { price: number }).price : 0;
       for (const id of a.eligibleIds) {
         if (a.submittedIds.includes(id)) continue;
-        if (s.players[id].cash >= min) submitBid(s, id, min);
+        if (s.players.get(id)!.cash >= min) submitBid(s, id, min);
         else fold(s, id);
       }
       if (allBidsIn(s)) resolveAuction(s);
@@ -610,9 +610,9 @@ function playToCompletion(s: GameState, maxSteps = 20000): void {
     if (s.pendingRaise) {
       const pr = s.pendingRaise;
       // try to liquidate enough; else go bankrupt
-      const p = s.players[pr.playerId];
+      const p = s.players.get(pr.playerId)!;
       // mortgage everything possible
-      for (const d of Object.values(s.deeds)) {
+      for (const d of [...s.deeds.values()]) {
         if (p.cash >= pr.amount) break;
         if (d.ownerId === pr.playerId && !d.mortgaged && d.buildings === 0) {
           mortgage(s, pr.playerId, d.tileIndex);
@@ -636,14 +636,14 @@ function playToCompletion(s: GameState, maxSteps = 20000): void {
       const pp = s.pendingPurchase;
       const tile = BOARD_CONFIG.tiles.find((t) => t.index === pp.tileIndex)!;
       const price = 'price' in tile ? (tile as { price: number }).price : 0;
-      if (s.players[pid].cash >= price) decideBuy(s);
+      if (s.players.get(pid)!.cash >= price) decideBuy(s);
       else decidePass(s);
       assertInvariants(s);
       continue;
     }
 
     if (isUnderAudit(s, pid) && s.awaitingRoll) {
-      if (s.players[pid].cash >= settleCost) resolveAudit(s, pid, 'pay');
+      if (s.players.get(pid)!.cash >= settleCost) resolveAudit(s, pid, 'pay');
       else roll(s);
       assertInvariants(s);
       continue;
