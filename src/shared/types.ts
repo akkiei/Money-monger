@@ -147,6 +147,17 @@ export interface GameState {
   // ── server-only (NOT synced to clients; included in snapshots) ──
   rngSeed: string;
   rngCursor: number;
+  decks: { govt_notice: string[]; govt_grant: string[] }; // card ids in draw order
+  turnDoubles: number; // consecutive doubles in the current turn
+  awaitingRoll: boolean; // active player may roll (turn start, or after doubles)
+  rollAgain: boolean; // last roll was a non-terminal double → roll again after resolving
+  extraTurnPending: boolean; // EXTRA_TURN card → active player goes again
+  // PAY_TO_ALL the active player couldn't afford up-front: recipients credited
+  // once they finish raising funds (RAISE_FUNDS_DONE).
+  pendingDistribution?: { recipients: PlayerId[]; amount: number };
+  // Sealed auction bid amounts — server-only, NEVER synced; revealed via the
+  // AUCTION_WON broadcast. `pendingAuction.submittedIds` is the public part.
+  auctionBids?: Record<PlayerId, number>;
 }
 
 // ═══════════════════════════════════════════════════════════════
