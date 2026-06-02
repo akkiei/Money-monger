@@ -1,16 +1,12 @@
 /**
  * engine/networth.ts
- * Canonical net worth (TECH_SPEC §4.15) + ranked standings with the
- * tie-break chain (§7.11). One source of truth, reused for the round-limit
- * standings and the game-over screen.
- *
- *   netWorth = cash
- *            + Σ price of unmortgaged owned tiles
- *            + Σ (buildings × district buildCost)
- *            + ½ Σ price of mortgaged owned tiles
+ * Canonical net worth (TECH_SPEC §4.15) + ranked standings with the tie-break
+ * chain (§7.11).
+ *   netWorth = cash + Σ price(unmortgaged) + Σ buildings×buildCost + ½ Σ price(mortgaged)
  */
 import { BOARD_CONFIG, type BoardConfig } from '../config/board.config';
-import type { GameState, PlayerId, StandingRow } from '../shared/types';
+import type { PlayerId, StandingRow } from '../shared/types';
+import type { GameState } from '../state/schema';
 import { buildingsOwned, propertiesOwned } from './board';
 
 export function netWorth(
@@ -18,36 +14,28 @@ export function netWorth(
   playerId: PlayerId,
   config: BoardConfig = BOARD_CONFIG,
 ): number {
-  const player = state.players[playerId];
+  const player = state.players.get(playerId);
   if (!player) return 0;
 
   let total = player.cash;
-
-  for (const deed of Object.values(state.deeds)) {
+  for (const deed of state.deeds.values()) {
     if (deed.ownerId !== playerId) continue;
     const tile = config.tiles.find((t) => t.index === deed.tileIndex);
     if (!tile || (tile.type !== 'property' && tile.type !== 'utility')) continue;
 
     total += deed.mortgaged ? Math.floor(tile.price / 2) : tile.price;
-
     if (tile.type === 'property' && deed.buildings > 0) {
       total += deed.buildings * config.districts[tile.districtId].buildCost;
     }
   }
-
   return total;
 }
 
-/**
- * Ranked standings, highest net worth first. Tie-break chain (§7.11):
- * net worth → cash → properties owned → buildings owned → playerId (stable).
- * The seeded coin-flip tier is applied at win-determination, not here.
- */
 export function computeStandings(
   state: GameState,
   config: BoardConfig = BOARD_CONFIG,
 ): StandingRow[] {
-  const rows = Object.values(state.players).map((p) => ({
+  const rows = Array.from(state.players.values()).map((p) => ({
     playerId: p.id,
     name: p.name,
     netWorth: netWorth(state, p.id, config),
