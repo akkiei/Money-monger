@@ -23,7 +23,8 @@ const gameServer = new Server({
   transport: new WebSocketTransport({ server: httpServer }),
 });
 
-gameServer.define("game_room", GameRoom);
+// filterBy(['code']) routes a guest's join({code}) to the host's room.
+gameServer.define("game_room", GameRoom).filterBy(["code"]);
 
 gameServer.listen(PORT).then(() => {
   console.log(`✅ Colyseus running on ws://localhost:${PORT}`);

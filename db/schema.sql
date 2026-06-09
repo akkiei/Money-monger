@@ -94,3 +94,22 @@ create policy matches_select_all on matches for select using (true);
 -- rooms / room_players / game_snapshots: NO client policies.
 -- With RLS enabled and no policies, anon/authenticated clients are denied;
 -- the service-role server key bypasses RLS for all game writes/reads.
+
+-- ─────────────────────────────────────────────────────────────
+-- Auto-create a profiles row for every new (anonymous) auth user, so
+-- rooms.host_id / room_players.player_id / matches.winner_id FKs resolve.
+-- ─────────────────────────────────────────────────────────────
+create or replace function public.handle_new_user()
+returns trigger as $$
+begin
+  insert into public.profiles (id, display_name, is_guest)
+  values (new.id, 'Player', true)
+  on conflict (id) do nothing;
+  return new;
+end;
+$$ language plpgsql security definer;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();

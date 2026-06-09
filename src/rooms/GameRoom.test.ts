@@ -23,7 +23,7 @@ let colyseus: ColyseusTestServer;
 before(async () => {
   colyseus = await boot({
     initializeGameServer: (gameServer) => {
-      gameServer.define('game_room', GameRoom);
+      gameServer.define('game_room', GameRoom).filterBy(['code']);
     },
   });
 });
@@ -45,7 +45,7 @@ function priceOf(tileIndex: number): number {
 
 describe('GameRoom (WS)', () => {
   it('lobby: clients join, guest cannot start, host can', async () => {
-    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'lobby-1' });
+    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'lobby-1', persist: false });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
     await settle(room);
@@ -64,7 +64,7 @@ describe('GameRoom (WS)', () => {
   });
 
   it('rejects an out-of-turn ROLL', async () => {
-    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'guard-1' });
+    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'guard-1', persist: false });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
     await settle(room);
@@ -82,6 +82,7 @@ describe('GameRoom (WS)', () => {
     const room = await colyseus.createRoom<GameState>('game_room', {
       seed: 'full-1',
       maxRounds: 5,
+      persist: false,
     });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
@@ -164,6 +165,81 @@ describe('GameRoom (WS)', () => {
     }
 
     assert.ok(steps < 4000, 'game terminated within step budget');
+    assert.equal(room.state.phase as string, 'game_over');
+    for (const p of room.state.players.values()) assert.ok(p.cash >= 0);
+  });
+
+  it('filterBy routes a guest to the host room by code and issues a token', async () => {
+    const host = await colyseus.sdk.create('game_room', { code: 'WXYZ', playerId: 'p1', name: 'P1', persist: false });
+    const joined = await host.waitForMessage('JOINED');
+    assert.equal(joined.code, 'WXYZ');
+    assert.ok(typeof joined.reconnectToken === 'string' && joined.reconnectToken.length > 0);
+
+    const guest = await colyseus.sdk.join('game_room', { code: 'WXYZ', playerId: 'p2', name: 'P2' });
+    assert.equal(guest.roomId, host.roomId); // routed to the same room by code
+
+    // an unknown code matches no room
+    await assert.rejects(() => colyseus.sdk.join('game_room', { code: 'QRST' }));
+
+    await guest.leave();
+    await host.leave();
+  });
+
+  it('a dropped player rejoins with their token; a wrong token is rejected', async () => {
+    const host = await colyseus.sdk.create('game_room', { code: 'RJON', playerId: 'p1', name: 'P1', persist: false });
+    await host.waitForMessage('JOINED');
+    const guest = await colyseus.sdk.join('game_room', { code: 'RJON', playerId: 'p2', name: 'P2' });
+    const token2 = (await guest.waitForMessage('JOINED')).reconnectToken;
+
+    host.send('START_GAME', { requestId: 's' });
+    await delay(100);
+    const server = colyseus.getRoomById(host.roomId) as { state: GameState };
+    assert.equal(server.state.phase as string, 'playing');
+
+    await guest.leave(); // deliberate drop → seat held, connection offline
+    await delay(50);
+    assert.equal(server.state.players.has('p2'), true);
+
+    // wrong token cannot reclaim the seat
+    await assert.rejects(() =>
+      colyseus.sdk.join('game_room', { code: 'RJON', playerId: 'p2', reconnectToken: 'nope' }),
+    );
+
+    // the correct token rejoins and goes back online
+    const rejoined = await colyseus.sdk.join('game_room', {
+      code: 'RJON',
+      playerId: 'p2',
+      reconnectToken: token2,
+    });
+    assert.equal((await rejoined.waitForMessage('JOINED')).playerId, 'p2');
+    await delay(50);
+    assert.equal(server.state.players.get('p2')!.connection, 'online');
+
+    await rejoined.leave();
+    await host.leave();
+  });
+
+  it('auto-plays to game_over via timers when no one acts', async () => {
+    const room = await colyseus.createRoom<GameState>('game_room', {
+      seed: 'auto-1',
+      maxRounds: 4,
+      turnTimeoutMs: 5,
+      auctionMs: 5,
+      voteMs: 5,
+      autoMs: 5,
+      persist: false,
+    });
+    const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
+    await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
+    await settle(room);
+
+    c1.send('START_GAME', { requestId: 'start' });
+    // send nothing else — server timers must drive the whole game
+    let waited = 0;
+    while (room.state.phase !== 'game_over' && waited < 8000) {
+      await delay(100);
+      waited += 100;
+    }
     assert.equal(room.state.phase as string, 'game_over');
     for (const p of room.state.players.values()) assert.ok(p.cash >= 0);
   });
