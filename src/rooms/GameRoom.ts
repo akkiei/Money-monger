@@ -12,6 +12,7 @@
  */
 import { randomUUID } from 'crypto';
 import { Client, Room } from 'colyseus';
+import { BOARD_CONFIG } from '../config/board.config';
 import { GAME_CONFIG } from '../config/config';
 import { generateRoomCode, isValidRoomCode } from '../shared/codes';
 import type { Command, CommandPayloads, ErrorCode } from '../shared/types';
@@ -57,14 +58,28 @@ interface JoinOptions {
   themeId?: string;
   maxRounds?: number | null;
   seed?: string;
+  // timer overrides (ms) — tests use small values to exercise auto-play fast
+  turnTimeoutMs?: number;
+  auctionMs?: number;
+  voteMs?: number;
+  autoMs?: number;
 }
 
 export class GameRoom extends Room<GameState> {
   private seen = new Map<string, Set<string>>(); // sessionId → handled requestIds
   private playerOf = new Map<string, string>(); // sessionId → playerId
   private tokens = new Map<string, string>(); // playerId → secret reconnect token
+  private timer?: ReturnType<typeof setTimeout>;
+  private turnTimeoutMs = GAME_CONFIG.TURN_TIMEOUT_S * 1000;
+  private auctionMs = BOARD_CONFIG.auctionConfig.bidTimerSeconds * 1000;
+  private voteMs = GAME_CONFIG.VOTE_DURATION_S * 1000;
+  private autoMs = 250; // fast auto-play for offline/AI seats
 
   onCreate(options: JoinOptions = {}): void {
+    if (options.turnTimeoutMs !== undefined) this.turnTimeoutMs = options.turnTimeoutMs;
+    if (options.auctionMs !== undefined) this.auctionMs = options.auctionMs;
+    if (options.voteMs !== undefined) this.voteMs = options.voteMs;
+    if (options.autoMs !== undefined) this.autoMs = options.autoMs;
     this.setState(
       createInitialState({
         code:
@@ -98,12 +113,14 @@ export class GameRoom extends Room<GameState> {
       this.playerOf.set(client.sessionId, playerId);
       if (!this.seen.has(client.sessionId)) this.seen.set(client.sessionId, new Set());
       existing.connection = 'online';
+      existing.isAI = false; // a returning human reclaims the seat from AI
       client.send('JOINED', {
         playerId,
         code: this.state.code,
         reconnectToken: this.tokens.get(playerId),
       });
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'online' });
+      this.scheduleTimers();
       return;
     }
 
@@ -148,10 +165,11 @@ export class GameRoom extends Room<GameState> {
       return;
     }
 
-    // Finished or a deliberate leave: just mark offline (seat persists for records).
+    // Finished or a deliberate leave: mark offline (seat persists for records).
     if (this.state.phase === 'game_over' || consented) {
       p.connection = 'offline';
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
+      this.scheduleTimers(); // their turn (if active) now auto-plays
       return;
     }
 
@@ -164,8 +182,11 @@ export class GameRoom extends Room<GameState> {
       p.connection = 'online';
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'online' });
     } catch {
-      p.connection = 'offline'; // AI takeover lands in a later chunk
+      // Grace expired → AI takeover: the seat keeps playing via auto-play.
+      p.connection = 'offline';
+      p.isAI = true;
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
+      this.scheduleTimers();
     }
   }
 
@@ -182,6 +203,7 @@ export class GameRoom extends Room<GameState> {
       if (cmd.requestId) handled.add(cmd.requestId);
 
       this.dispatch(client, pid, cmd);
+      this.scheduleTimers();
     });
   }
 
@@ -345,5 +367,94 @@ export class GameRoom extends Room<GameState> {
 
   private err(client: Client, code: ErrorCode, requestId?: string): void {
     client.send('ERROR', { code, requestId });
+  }
+
+  // ── timers & auto-play ──────────────────────────────────────
+  private clearTimer(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  // (Re)arm the timer for the current phase. Offline/AI active players auto-play
+  // quickly (autoMs); online humans get the full turn timeout.
+  private scheduleTimers(): void {
+    this.clearTimer();
+    const s = this.state;
+    if (s.phase === 'playing') {
+      const active = s.players.get(activePlayerId(s));
+      const ms = active && (active.connection !== 'online' || active.isAI) ? this.autoMs : this.turnTimeoutMs;
+      s.turnEndsAt = Date.now() + ms;
+      this.timer = setTimeout(() => this.autoPlayStep(), ms);
+    } else if (s.phase === 'auction' && s.pendingAuction) {
+      s.pendingAuction.endsAt = Date.now() + this.auctionMs;
+      this.timer = setTimeout(() => this.resolveAuctionTimeout(), this.auctionMs);
+    } else if (s.phase === 'round_vote' && s.pendingVote) {
+      s.pendingVote.endsAt = Date.now() + this.voteMs;
+      this.timer = setTimeout(() => this.resolveVoteTimeout(), this.voteMs);
+    }
+  }
+
+  // One safe-default action for the active player (turn timeout / AI / offline).
+  private autoPlayStep(): void {
+    const s = this.state;
+    if (s.phase !== 'playing') return this.scheduleTimers();
+    const pid = activePlayerId(s);
+    const p = s.players.get(pid);
+    if (!p) return this.scheduleTimers();
+
+    if (s.pendingRaise) {
+      const pr = s.pendingRaise;
+      if (s.players.get(pr.playerId)!.cash >= pr.amount) {
+        raiseFundsDone(s);
+        afterDecisionResolved(s);
+      } else {
+        const d = [...s.deeds.values()].find(
+          (x) => x.ownerId === pr.playerId && !x.mortgaged && x.buildings === 0,
+        );
+        if (d) mortgage(s, pr.playerId, d.tileIndex);
+        else {
+          declareBankruptcyCommand(s);
+          this.broadcast('BANKRUPTCY', { playerId: pr.playerId, creditorId: null });
+          beginTurn(s);
+          this.afterTurnBoundary();
+        }
+      }
+    } else if (s.pendingPurchase) {
+      decidePass(s); // safe default: pass → auction
+    } else if (p.audit && s.awaitingRoll) {
+      resolveAudit(s, pid, 'wait');
+    } else if (s.awaitingRoll || s.rollAgain) {
+      const out = roll(s);
+      if (out.ok) {
+        this.broadcast('ROLL_RESULT', { playerId: pid, ...out.dice });
+        if (out.path) this.broadcast('MOVE', { playerId: pid, path: out.path, passedStart: out.passedStart });
+      }
+    } else if (endTurn(s).ok) {
+      this.broadcast('TURN_CHANGED', { playerId: activePlayerId(s), turnEndsAt: s.turnEndsAt });
+      this.afterTurnBoundary();
+    }
+    this.scheduleTimers();
+  }
+
+  private resolveAuctionTimeout(): void {
+    const s = this.state;
+    if (s.phase !== 'auction' || !s.pendingAuction) return;
+    for (const id of [...s.pendingAuction.eligibleIds]) {
+      if (id && !s.pendingAuction.submittedIds.includes(id)) fold(s, id);
+    }
+    this.broadcast('AUCTION_WON', resolveAuction(s));
+    this.scheduleTimers();
+  }
+
+  private resolveVoteTimeout(): void {
+    if (this.state.phase !== 'round_vote') return;
+    this.resolveVoteAndContinue();
+    this.scheduleTimers();
+  }
+
+  onDispose(): void {
+    this.clearTimer();
   }
 }

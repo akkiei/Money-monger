@@ -217,4 +217,28 @@ describe('GameRoom (WS)', () => {
     await rejoined.leave();
     await host.leave();
   });
+
+  it('auto-plays to game_over via timers when no one acts', async () => {
+    const room = await colyseus.createRoom<GameState>('game_room', {
+      seed: 'auto-1',
+      maxRounds: 4,
+      turnTimeoutMs: 5,
+      auctionMs: 5,
+      voteMs: 5,
+      autoMs: 5,
+    });
+    const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
+    await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
+    await settle(room);
+
+    c1.send('START_GAME', { requestId: 'start' });
+    // send nothing else — server timers must drive the whole game
+    let waited = 0;
+    while (room.state.phase !== 'game_over' && waited < 8000) {
+      await delay(100);
+      waited += 100;
+    }
+    assert.equal(room.state.phase as string, 'game_over');
+    for (const p of room.state.players.values()) assert.ok(p.cash >= 0);
+  });
 });
