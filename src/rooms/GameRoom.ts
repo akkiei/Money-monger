@@ -14,6 +14,8 @@ import { randomUUID } from 'crypto';
 import { Client, Room } from 'colyseus';
 import { BOARD_CONFIG } from '../config/board.config';
 import { GAME_CONFIG } from '../config/config';
+import { supabase } from '../lib/supabase';
+import * as db from '../lib/persistence';
 import { generateRoomCode, isValidRoomCode } from '../shared/codes';
 import type { Command, CommandPayloads, ErrorCode } from '../shared/types';
 import { GameState } from '../state/schema';
@@ -58,6 +60,8 @@ interface JoinOptions {
   themeId?: string;
   maxRounds?: number | null;
   seed?: string;
+  token?: string; // Supabase access token (verified in onAuth)
+  persist?: boolean; // default true; tests pass false to stay DB-free
   // timer overrides (ms) — tests use small values to exercise auto-play fast
   turnTimeoutMs?: number;
   auctionMs?: number;
@@ -74,8 +78,23 @@ export class GameRoom extends Room<GameState> {
   private auctionMs = BOARD_CONFIG.auctionConfig.bidTimerSeconds * 1000;
   private voteMs = GAME_CONFIG.VOTE_DURATION_S * 1000;
   private autoMs = 250; // fast auto-play for offline/AI seats
+  private persist = true;
+  private dbRoomId: string | null = null;
+  private roomRowReady?: Promise<string | null>;
+  private startedAtMs = 0;
+  private snapVersion = 0;
+
+  async onAuth(_client: Client, options: JoinOptions): Promise<unknown> {
+    if (options?.token) {
+      const { data, error } = await supabase.auth.getUser(options.token);
+      if (error || !data.user) throw new Error('AUTHENTICATION');
+      return { playerId: data.user.id };
+    }
+    return true;
+  }
 
   onCreate(options: JoinOptions = {}): void {
+    this.persist = options.persist !== false;
     if (options.turnTimeoutMs !== undefined) this.turnTimeoutMs = options.turnTimeoutMs;
     if (options.auctionMs !== undefined) this.auctionMs = options.auctionMs;
     if (options.voteMs !== undefined) this.voteMs = options.voteMs;
@@ -101,7 +120,8 @@ export class GameRoom extends Room<GameState> {
   }
 
   onJoin(client: Client, options: JoinOptions = {}): void {
-    const playerId = options.playerId ?? client.sessionId;
+    const authed = (client.auth as { playerId?: string } | undefined)?.playerId;
+    const playerId = authed ?? options.playerId ?? client.sessionId;
     const existing = this.state.players.get(playerId);
 
     // ── Rejoin: an existing seat (app reopen / new socket) ──
@@ -144,6 +164,11 @@ export class GameRoom extends Room<GameState> {
     this.tokens.set(playerId, token);
     client.send('JOINED', { playerId, code: this.state.code, reconnectToken: token });
     this.broadcast('PLAYER_JOINED', { playerId, name: options.name ?? 'Player' });
+
+    if (this.persist) {
+      const seat = this.state.players.size;
+      void this.persistSeat(playerId, options.name ?? 'Player', seat, token);
+    }
   }
 
   async onLeave(client: Client, consented: boolean): Promise<void> {
@@ -245,6 +270,9 @@ export class GameRoom extends Room<GameState> {
         }
         startGame(s);
         this.broadcast('GAME_STARTED', { turnOrder: [...s.turnOrder] });
+        this.startedAtMs = Date.now();
+        if (this.persist && this.dbRoomId) void db.setRoomStatus(this.dbRoomId, 'playing');
+        this.snapshot();
         return;
       }
 
@@ -352,13 +380,105 @@ export class GameRoom extends Room<GameState> {
       this.broadcast('VOTE_STARTED', { endsAt: this.state.pendingVote?.endsAt ?? 0 });
     } else if (progress) {
       this.broadcast('GAME_OVER', progress);
+      this.finalize(progress.reason, progress.winnerId, progress.standings);
+    } else {
+      this.snapshot();
     }
   }
 
   private resolveVoteAndContinue(): void {
     const result = resolveVote(this.state);
     this.broadcast('VOTE_RESULT', { outcome: result ? 'end' : 'continue' });
-    if (result) this.broadcast('GAME_OVER', result);
+    if (result) {
+      this.broadcast('GAME_OVER', result);
+      this.finalize(result.reason, result.winnerId, result.standings);
+    }
+  }
+
+  // ── persistence (best-effort; never blocks gameplay) ────────
+  private ensureRoomRow(hostId: string): Promise<string | null> {
+    if (!this.roomRowReady) {
+      this.roomRowReady = db
+        .createRoomRow({
+          code: this.state.code,
+          hostId,
+          themeId: this.state.themeId,
+          countryId: this.state.countryId,
+          config: {
+            maxRounds: this.state.maxRounds < 0 ? null : this.state.maxRounds,
+            countryId: this.state.countryId,
+            startingCash: this.state.startingCash,
+            themeId: this.state.themeId,
+          },
+          serverInstance: this.roomId,
+        })
+        .then((id) => {
+          this.dbRoomId = id;
+          return id;
+        });
+    }
+    return this.roomRowReady;
+  }
+
+  private async persistSeat(
+    playerId: string,
+    name: string,
+    seat: number,
+    token: string,
+  ): Promise<void> {
+    const rid = await this.ensureRoomRow(playerId); // host id captured on first call
+    if (!rid) return;
+    await db.upsertSeat({
+      roomId: rid,
+      playerId,
+      seat,
+      name,
+      color: null,
+      isAI: false,
+      reconnectToken: token,
+      status: 'active',
+    });
+  }
+
+  // Snapshot incl. server-only fields (synced fields via toJSON).
+  private serializeState(): unknown {
+    const s = this.state as unknown as { toJSON?: () => object };
+    const base = typeof s.toJSON === 'function' ? s.toJSON() : {};
+    return {
+      ...base,
+      rngSeed: this.state.rngSeed,
+      rngCursor: this.state.rngCursor,
+      decks: this.state.decks,
+      turnDoubles: this.state.turnDoubles,
+      awaitingRoll: this.state.awaitingRoll,
+      rollAgain: this.state.rollAgain,
+      extraTurnPending: this.state.extraTurnPending,
+    };
+  }
+
+  private snapshot(): void {
+    if (!this.persist || !this.dbRoomId) return;
+    void db.saveSnapshot(this.dbRoomId, ++this.snapVersion, this.serializeState());
+  }
+
+  private finalize(
+    reason: string,
+    winnerId: string | null,
+    standings: import('../shared/types').StandingRow[],
+  ): void {
+    if (!this.persist || !this.dbRoomId) return;
+    void db.setRoomStatus(this.dbRoomId, 'finished', new Date().toISOString());
+    void db.writeMatch({
+      roomId: this.dbRoomId,
+      themeId: this.state.themeId,
+      countryId: this.state.countryId,
+      roundsPlayed: this.state.round,
+      winReason: reason,
+      winnerId,
+      standings,
+      durationSeconds: this.startedAtMs ? Math.floor((Date.now() - this.startedAtMs) / 1000) : 0,
+    });
+    this.snapshot();
   }
 
   private report(client: Client, r: ActionResult, requestId?: string): void {

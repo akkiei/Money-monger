@@ -6,8 +6,8 @@
  */
 import { GAME_CONFIG } from "../config/config";
 
-// A–Z without O  +  2–9  → 33 characters.
-export const CODE_CHARS = "ABCDEFGHIJKLMNPQRSTUVWXYZ23456789";
+// A–Z without O  +  2–9  → 33 characters, @# - special chars. 
+export const CODE_CHARS = "#@ABCDEFGHIJKLMNPQRSTUVWXYZ23456789";
 
 export function generateRoomCode(
   length: number = GAME_CONFIG.ROOM_CODE_LENGTH,

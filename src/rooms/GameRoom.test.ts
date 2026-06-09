@@ -45,7 +45,7 @@ function priceOf(tileIndex: number): number {
 
 describe('GameRoom (WS)', () => {
   it('lobby: clients join, guest cannot start, host can', async () => {
-    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'lobby-1' });
+    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'lobby-1', persist: false });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
     await settle(room);
@@ -64,7 +64,7 @@ describe('GameRoom (WS)', () => {
   });
 
   it('rejects an out-of-turn ROLL', async () => {
-    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'guard-1' });
+    const room = await colyseus.createRoom<GameState>('game_room', { seed: 'guard-1', persist: false });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
     await settle(room);
@@ -82,6 +82,7 @@ describe('GameRoom (WS)', () => {
     const room = await colyseus.createRoom<GameState>('game_room', {
       seed: 'full-1',
       maxRounds: 5,
+      persist: false,
     });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     const c2 = await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });
@@ -169,7 +170,7 @@ describe('GameRoom (WS)', () => {
   });
 
   it('filterBy routes a guest to the host room by code and issues a token', async () => {
-    const host = await colyseus.sdk.create('game_room', { code: 'WXYZ', playerId: 'p1', name: 'P1' });
+    const host = await colyseus.sdk.create('game_room', { code: 'WXYZ', playerId: 'p1', name: 'P1', persist: false });
     const joined = await host.waitForMessage('JOINED');
     assert.equal(joined.code, 'WXYZ');
     assert.ok(typeof joined.reconnectToken === 'string' && joined.reconnectToken.length > 0);
@@ -185,7 +186,7 @@ describe('GameRoom (WS)', () => {
   });
 
   it('a dropped player rejoins with their token; a wrong token is rejected', async () => {
-    const host = await colyseus.sdk.create('game_room', { code: 'RJON', playerId: 'p1', name: 'P1' });
+    const host = await colyseus.sdk.create('game_room', { code: 'RJON', playerId: 'p1', name: 'P1', persist: false });
     await host.waitForMessage('JOINED');
     const guest = await colyseus.sdk.join('game_room', { code: 'RJON', playerId: 'p2', name: 'P2' });
     const token2 = (await guest.waitForMessage('JOINED')).reconnectToken;
@@ -226,6 +227,7 @@ describe('GameRoom (WS)', () => {
       auctionMs: 5,
       voteMs: 5,
       autoMs: 5,
+      persist: false,
     });
     const c1 = await colyseus.connectTo(room, { playerId: 'p1', name: 'P1' });
     await colyseus.connectTo(room, { playerId: 'p2', name: 'P2' });

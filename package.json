@@ -6,7 +6,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "node --import tsx --test src/engine/*.test.ts src/rooms/*.test.ts"
+    "test": "node --import tsx --test src/engine/*.test.ts src/rooms/*.test.ts",
+    "test:db": "node --import tsx --test src/lib/*.test.ts"
   },
   "dependencies": {
     "@colyseus/schema": "^2.0.0",
