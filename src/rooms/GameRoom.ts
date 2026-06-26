@@ -23,6 +23,9 @@ import {
   activePlayerId,
   createInitialState,
   createPlayer,
+  hydrateState,
+  pickColor,
+  PLAYER_COLORS,
   startGame,
 } from '../engine/state';
 import {
@@ -35,7 +38,7 @@ import {
 } from '../engine/turn';
 import { buildHouse, mortgage, sellBuilding, unmortgage } from '../engine/property';
 import { resolveAudit } from '../engine/audit';
-import { allBidsIn, fold, resolveAuction, submitBid } from '../engine/auction';
+import { allBidsIn, fold, foldAbsentBidders, resolveAuction, submitBid } from '../engine/auction';
 import {
   activePlayers,
   declareBankruptcyCommand,
@@ -67,17 +70,20 @@ interface JoinOptions {
   auctionMs?: number;
   voteMs?: number;
   autoMs?: number;
+  graceS?: number; // reconnection grace (seconds); tests shrink it
 }
 
 export class GameRoom extends Room<GameState> {
   private seen = new Map<string, Set<string>>(); // sessionId → handled requestIds
   private playerOf = new Map<string, string>(); // sessionId → playerId
+  private liveSession = new Map<string, string>(); // playerId → current live sessionId
   private tokens = new Map<string, string>(); // playerId → secret reconnect token
   private timer?: ReturnType<typeof setTimeout>;
   private turnTimeoutMs = GAME_CONFIG.TURN_TIMEOUT_S * 1000;
   private auctionMs = BOARD_CONFIG.auctionConfig.bidTimerSeconds * 1000;
   private voteMs = GAME_CONFIG.VOTE_DURATION_S * 1000;
   private autoMs = 250; // fast auto-play for offline/AI seats
+  private graceS: number = GAME_CONFIG.DISCONNECT_GRACE_S;
   private persist = true;
   private dbRoomId: string | null = null;
   private roomRowReady?: Promise<string | null>;
@@ -93,12 +99,26 @@ export class GameRoom extends Room<GameState> {
     return true;
   }
 
-  onCreate(options: JoinOptions = {}): void {
+  async onCreate(options: JoinOptions = {}): Promise<void> {
     this.persist = options.persist !== false;
     if (options.turnTimeoutMs !== undefined) this.turnTimeoutMs = options.turnTimeoutMs;
     if (options.auctionMs !== undefined) this.auctionMs = options.auctionMs;
     if (options.voteMs !== undefined) this.voteMs = options.voteMs;
     if (options.autoMs !== undefined) this.autoMs = options.autoMs;
+    if (options.graceS !== undefined) this.graceS = options.graceS;
+
+    // Resume-after-restart: if this room is being created for a code that still
+    // has an in-progress game persisted, rehydrate from the latest snapshot
+    // instead of starting a fresh lobby.
+    if (this.persist && options.code && isValidRoomCode(options.code)) {
+      const resumed = await this.tryRehydrate(options.code);
+      if (resumed) {
+        this.registerHandlers();
+        console.log(`[GameRoom] resumed — code ${this.state.code} (phase ${this.state.phase})`);
+        return;
+      }
+    }
+
     this.setState(
       createInitialState({
         code:
@@ -119,9 +139,47 @@ export class GameRoom extends Room<GameState> {
     console.log(`[GameRoom] created — code ${this.state.code}`);
   }
 
+  // Look up a still-'playing' room with this code and rehydrate its latest
+  // snapshot. Returns false (→ fresh lobby) when there's nothing to resume.
+  private async tryRehydrate(code: string): Promise<boolean> {
+    const room = await db.findResumableRoom(code);
+    if (!room) return false;
+    const snap = await db.loadLatestSnapshot(room.id);
+    if (!snap?.state) return false;
+
+    const state = hydrateState(snap.state);
+    // Only resume an active game; never a lobby or a finished one.
+    if (state.phase === 'lobby' || state.phase === 'game_over') return false;
+
+    // Everyone is disconnected from this fresh room instance until they rejoin;
+    // timers arm on the first onJoin (active human → full timeout; else AI plays).
+    for (const p of state.players.values()) p.connection = 'offline';
+
+    this.setState(state);
+    this.dbRoomId = room.id;
+    this.roomRowReady = Promise.resolve(room.id); // don't insert a duplicate rooms row
+    this.snapVersion = snap.version;
+    this.startedAtMs = Date.now(); // duration measured from resume (best-effort)
+    this.tokens = await db.loadSeatTokens(room.id); // restore reconnect-token auth
+    return true;
+  }
+
   onJoin(client: Client, options: JoinOptions = {}): void {
     const authed = (client.auth as { playerId?: string } | undefined)?.playerId;
-    const playerId = authed ?? options.playerId ?? client.sessionId;
+    let playerId = authed ?? options.playerId ?? client.sessionId;
+
+    // Reconnect by secret token: if the caller presents a saved seat's token and
+    // it matches, trust it to resolve the seat — even when the anonymous identity
+    // (authed uid) drifted across a reload, or after a restart+rehydrate. The
+    // token IS the ownership credential, so this is the authoritative match.
+    if (
+      options.playerId &&
+      options.reconnectToken &&
+      this.tokens.get(options.playerId) === options.reconnectToken
+    ) {
+      playerId = options.playerId;
+    }
+
     const existing = this.state.players.get(playerId);
 
     // ── Rejoin: an existing seat (app reopen / new socket) ──
@@ -131,6 +189,7 @@ export class GameRoom extends Room<GameState> {
         throw new Error('BAD_TOKEN');
       }
       this.playerOf.set(client.sessionId, playerId);
+      this.liveSession.set(playerId, client.sessionId); // this socket now owns the seat
       if (!this.seen.has(client.sessionId)) this.seen.set(client.sessionId, new Set());
       existing.connection = 'online';
       existing.isAI = false; // a returning human reclaims the seat from AI
@@ -146,16 +205,20 @@ export class GameRoom extends Room<GameState> {
 
     // ── New seat: lobby only ──
     if (this.state.phase !== 'lobby') throw new Error('ALREADY_STARTED');
+    // Cap seats at the palette size so every player gets a unique color.
+    if (this.state.players.size >= PLAYER_COLORS.length) throw new Error('ROOM_FULL');
 
     const isHost = this.state.players.size === 0;
+    const color = pickColor([...this.state.players.values()].map((p) => p.color));
     this.state.players.set(
       playerId,
       createPlayer(
-        { id: playerId, name: options.name ?? 'Player', color: '', isHost },
+        { id: playerId, name: options.name ?? 'Player', color, isHost },
         this.state.startingCash,
       ),
     );
     this.playerOf.set(client.sessionId, playerId);
+    this.liveSession.set(playerId, client.sessionId);
     this.seen.set(client.sessionId, new Set());
 
     // Issue the secret per-game reconnect token; the client persists it as part
@@ -194,24 +257,33 @@ export class GameRoom extends Room<GameState> {
     if (this.state.phase === 'game_over' || consented) {
       p.connection = 'offline';
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
-      this.scheduleTimers(); // their turn (if active) now auto-plays
+      this.settleAbsent(); // nothing waits on them (turn auto-plays, auction/vote settle)
       return;
     }
 
-    // Unexpected drop mid-game: hold the seat through a grace window.
+    // Unexpected drop mid-game: hold the seat through a grace window. The game
+    // still doesn't wait on them — turn auto-plays and any pending auction/vote
+    // settles immediately; the seat is just kept reclaimable until grace ends.
     p.connection = 'reconnecting';
     this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'reconnecting' });
+    this.settleAbsent();
     try {
-      await this.allowReconnection(client, GAME_CONFIG.DISCONNECT_GRACE_S);
+      await this.allowReconnection(client, this.graceS);
+      // Colyseus-native reconnect of THIS socket (rare; the app rejoins via a
+      // fresh join). Only adopt it if a newer socket hasn't already taken over.
+      if (this.liveSession.get(playerId) !== client.sessionId) return;
       this.playerOf.set(client.sessionId, playerId);
       p.connection = 'online';
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'online' });
+      this.scheduleTimers(); // back online → restore the full turn timer
     } catch {
-      // Grace expired → AI takeover: the seat keeps playing via auto-play.
+      // Grace expired. If the player already reconnected via a new socket (the
+      // app's resume path), this stale expiry must NOT knock them offline.
+      if (this.liveSession.get(playerId) !== client.sessionId) return;
       p.connection = 'offline';
       p.isAI = true;
       this.broadcast('PLAYER_PRESENCE', { playerId, connection: 'offline' });
-      this.scheduleTimers();
+      this.settleAbsent();
     }
   }
 
@@ -228,8 +300,16 @@ export class GameRoom extends Room<GameState> {
       if (cmd.requestId) handled.add(cmd.requestId);
 
       this.dispatch(client, pid, cmd);
+      this.flushEvents();
       this.scheduleTimers();
     });
+  }
+
+  // Broadcast (and clear) the events the engine queued during a command.
+  private flushEvents(): void {
+    const q = this.state.pendingEvents;
+    for (const e of q) this.broadcast(e.type, e.payload);
+    q.length = 0;
   }
 
   private isActive(pid: string): boolean {
@@ -284,28 +364,35 @@ export class GameRoom extends Room<GameState> {
         if (out.path) {
           this.broadcast('MOVE', { playerId: pid, path: out.path, passedStart: out.passedStart });
         }
+        // A rolled-under-audit attempt that didn't free the player (no move)
+        // consumes the turn → pass play on.
+        if (out.auditRoll) this.advanceTurnNow();
         return;
       }
 
       case 'BUY':
         if (!this.isActive(pid)) return this.err(client, 'NOT_YOUR_TURN', cmd.requestId);
         return this.report(client, decideBuy(s), cmd.requestId);
-      case 'PASS':
+      case 'PASS': {
         if (!this.isActive(pid)) return this.err(client, 'NOT_YOUR_TURN', cmd.requestId);
-        return this.report(client, decidePass(s), cmd.requestId);
+        const r = decidePass(s);
+        if (!r.ok) return this.err(client, r.error, cmd.requestId);
+        this.settleAuction(); // drop absent bidders right away
+        return;
+      }
 
       case 'BID': {
         const r = submitBid(s, pid, pl<'BID'>().amount);
         if (!r.ok) return this.err(client, r.error, cmd.requestId);
         this.broadcast('AUCTION_BID', { playerId: pid });
-        this.maybeResolveAuction();
+        this.settleAuction();
         return;
       }
       case 'FOLD': {
         const r = fold(s, pid);
         if (!r.ok) return this.err(client, r.error, cmd.requestId);
         this.broadcast('AUCTION_BID', { playerId: pid });
-        this.maybeResolveAuction();
+        this.settleAuction();
         return;
       }
 
@@ -337,16 +424,20 @@ export class GameRoom extends Room<GameState> {
         return;
       }
 
-      case 'RESOLVE_AUDIT':
+      case 'RESOLVE_AUDIT': {
         if (!this.isActive(pid)) return this.err(client, 'NOT_YOUR_TURN', cmd.requestId);
-        return this.report(client, resolveAudit(s, pid, pl<'RESOLVE_AUDIT'>().choice), cmd.requestId);
+        const choice = pl<'RESOLVE_AUDIT'>().choice;
+        const r = resolveAudit(s, pid, choice);
+        if (!r.ok) return this.err(client, r.error, cmd.requestId);
+        // Waiting it out consumes the turn → pass play on. Pay/card free the
+        // player, who then rolls and moves on this same turn.
+        if (choice === 'wait') this.advanceTurnNow();
+        return;
+      }
 
       case 'END_TURN': {
         if (!this.isActive(pid)) return this.err(client, 'NOT_YOUR_TURN', cmd.requestId);
-        const r = endTurn(s);
-        if (!r.ok) return this.err(client, r.error, cmd.requestId);
-        this.broadcast('TURN_CHANGED', { playerId: activePlayerId(s), turnEndsAt: s.turnEndsAt });
-        this.afterTurnBoundary();
+        if (!this.advanceTurnNow()) return this.err(client, 'ILLEGAL_ACTION', cmd.requestId);
         return;
       }
 
@@ -356,9 +447,7 @@ export class GameRoom extends Room<GameState> {
         this.broadcast('VOTE_UPDATED', {
           votes: Object.fromEntries(s.pendingVote?.votes ?? []),
         });
-        if (s.pendingVote && activePlayers(s).every((id) => s.pendingVote!.votes.has(id))) {
-          this.resolveVoteAndContinue();
-        }
+        this.settleVote();
         return;
       }
 
@@ -367,9 +456,44 @@ export class GameRoom extends Room<GameState> {
     }
   }
 
+  // End the active player's turn and announce it. Returns false (no broadcast)
+  // when the turn can't legally end yet (awaiting roll / pending decision).
+  private advanceTurnNow(): boolean {
+    if (!endTurn(this.state).ok) return false;
+    this.broadcast('TURN_CHANGED', { playerId: activePlayerId(this.state), turnEndsAt: this.state.turnEndsAt });
+    this.afterTurnBoundary();
+    return true;
+  }
+
   private maybeResolveAuction(): void {
     if (!allBidsIn(this.state)) return;
     this.broadcast('AUCTION_WON', resolveAuction(this.state));
+  }
+
+  // Auction never waits on dropped players: fold the disconnected, then resolve
+  // once every remaining (connected) bidder is in.
+  private settleAuction(): void {
+    if (!this.state.pendingAuction) return;
+    foldAbsentBidders(this.state);
+    this.maybeResolveAuction();
+  }
+
+  // Continue-vote resolves as soon as every CONNECTED active player has voted —
+  // absent players don't block (resolveVote counts a missing vote as 'end').
+  private settleVote(): void {
+    const s = this.state;
+    if (!s.pendingVote) return;
+    const present = activePlayers(s).filter((id) => s.players.get(id)?.connection === 'online');
+    if (present.every((id) => s.pendingVote!.votes.has(id))) this.resolveVoteAndContinue();
+  }
+
+  // A player became unreachable (drop / grace expiry): make sure nothing is left
+  // waiting on them — settle any pending auction/vote and re-arm turn timers.
+  private settleAbsent(): void {
+    this.settleAuction();
+    this.settleVote();
+    this.flushEvents();
+    this.scheduleTimers();
   }
 
   // After a turn ends or a bankruptcy: last-standing / round-limit check.
@@ -378,6 +502,7 @@ export class GameRoom extends Room<GameState> {
     if (progress === 'vote') {
       startContinueVote(this.state);
       this.broadcast('VOTE_STARTED', { endsAt: this.state.pendingVote?.endsAt ?? 0 });
+      this.settleVote(); // resolve at once if no connected players remain to vote
     } else if (progress) {
       this.broadcast('GAME_OVER', progress);
       this.finalize(progress.reason, progress.winnerId, progress.standings);
@@ -426,6 +551,7 @@ export class GameRoom extends Room<GameState> {
     seat: number,
     token: string,
   ): Promise<void> {
+    await db.ensureProfile(playerId, name); // satisfy rooms.host_id / room_players.player_id FKs
     const rid = await this.ensureRoomRow(playerId); // host id captured on first call
     if (!rid) return;
     await db.upsertSeat({
@@ -524,6 +650,12 @@ export class GameRoom extends Room<GameState> {
     const p = s.players.get(pid);
     if (!p) return this.scheduleTimers();
 
+    // An online, non-AI seat reaching here means the human ran out of time —
+    // tell clients so they can show "AI took <name>'s turn".
+    if (p.connection === 'online' && !p.isAI) {
+      this.broadcast('AUTO_PLAY', { playerId: pid });
+    }
+
     if (s.pendingRaise) {
       const pr = s.pendingRaise;
       if (s.players.get(pr.playerId)!.cash >= pr.amount) {
@@ -544,17 +676,19 @@ export class GameRoom extends Room<GameState> {
     } else if (s.pendingPurchase) {
       decidePass(s); // safe default: pass → auction
     } else if (p.audit && s.awaitingRoll) {
-      resolveAudit(s, pid, 'wait');
+      resolveAudit(s, pid, 'wait'); // sit out → consumes the turn
+      this.advanceTurnNow();
     } else if (s.awaitingRoll || s.rollAgain) {
       const out = roll(s);
       if (out.ok) {
         this.broadcast('ROLL_RESULT', { playerId: pid, ...out.dice });
         if (out.path) this.broadcast('MOVE', { playerId: pid, path: out.path, passedStart: out.passedStart });
+        if (out.auditRoll) this.advanceTurnNow(); // failed/served audit roll consumes the turn
       }
-    } else if (endTurn(s).ok) {
-      this.broadcast('TURN_CHANGED', { playerId: activePlayerId(s), turnEndsAt: s.turnEndsAt });
-      this.afterTurnBoundary();
+    } else {
+      this.advanceTurnNow();
     }
+    this.flushEvents();
     this.scheduleTimers();
   }
 

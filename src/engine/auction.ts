@@ -66,6 +66,17 @@ export function allBidsIn(state: GameState): boolean {
   return a ? a.eligibleIds.every((id) => a.submittedIds.includes(id)) : false;
 }
 
+// Auto-fold any eligible bidder who isn't connected, so the auction never waits
+// on a player who dropped and won't return (they simply don't bid).
+export function foldAbsentBidders(state: GameState): void {
+  const a = state.pendingAuction;
+  if (!a) return;
+  for (const id of [...a.eligibleIds]) {
+    if (!id || a.submittedIds.includes(id)) continue;
+    if (state.players.get(id)?.connection !== 'online') fold(state, id);
+  }
+}
+
 export interface AuctionResult {
   winnerId: PlayerId | null;
   amount: number;

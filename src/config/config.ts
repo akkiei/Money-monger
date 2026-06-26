@@ -18,7 +18,7 @@ export const GAME_CONFIG = {
   VOTE_DURATION_S: 15, // continue-vote countdown (seconds)
 
   // ── Turn ─────────────────────────────────────────────────
-  TURN_TIMEOUT_S: 30, // seconds before Banker auto-plays defaults
+  TURN_TIMEOUT_S: 120, // seconds before Banker auto-plays defaults for a human
   MAX_DOUBLES_IN_A_ROW: 3, // 3rd double → immediate audit
 
   // ── Mortgage ─────────────────────────────────────────────

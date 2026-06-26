@@ -11,9 +11,10 @@ import {
 import { GAME_CONFIG } from '../config/config';
 import type { PlayerId, TileIndex } from '../shared/types';
 import type { GameState } from '../state/schema';
-import { getTile, ownedTileIndices } from './board';
+import { getTile } from './board';
 import { bankTransfer, BANK } from './banker';
 import { fail, OK, type ActionResult } from './result';
+import { emit } from './emit';
 
 function districtBuildingCounts(
   state: GameState,
@@ -25,17 +26,6 @@ function districtBuildingCounts(
   );
 }
 
-function ownsWholeDistrict(
-  state: GameState,
-  playerId: PlayerId,
-  districtId: string,
-  config: BoardConfig,
-): boolean {
-  const owned = ownedTileIndices(state, playerId);
-  return getDistrictTiles(config, districtId).every((t) =>
-    owned.includes(t.index),
-  );
-}
 
 export function buyProperty(
   state: GameState,
@@ -62,26 +52,23 @@ export function buyProperty(
 }
 
 // Eligibility shared by BUILD and the FREE_BUILD card (ignores funds).
+// MVP rule (host decision): a player may upgrade ANY property they own — no
+// whole-color-group or even-building requirement — as long as it's unmortgaged
+// and below the max level. The UI offers this on a later visit, never on the
+// turn it was bought.
 export function canBuildOn(
   state: GameState,
   playerId: PlayerId,
   tileIndex: TileIndex,
-  config: BoardConfig = BOARD_CONFIG,
+  _config: BoardConfig = BOARD_CONFIG,
 ): boolean {
-  const tile = getTile(tileIndex, config);
+  const tile = getTile(tileIndex, _config);
   if (!tile || tile.type !== 'property') return false;
 
   const deed = state.deeds.get(String(tileIndex));
   if (!deed || deed.ownerId !== playerId) return false;
-  if (deed.buildings >= 4) return false;
-  if (!ownsWholeDistrict(state, playerId, tile.districtId, config)) return false;
-
-  const districtTiles = getDistrictTiles(config, tile.districtId);
-  if (districtTiles.some((t) => state.deeds.get(String(t.index))?.mortgaged)) {
-    return false;
-  }
-  const counts = districtBuildingCounts(state, tile.districtId, config);
-  return deed.buildings === Math.min(...counts);
+  if (deed.mortgaged) return false;
+  return deed.buildings < 4;
 }
 
 export function buildHouse(
@@ -96,7 +83,9 @@ export function buildHouse(
   const cost = config.districts[tile.districtId].buildCost;
   if (!bankTransfer(state, playerId, BANK, cost).ok) return fail('INSUFFICIENT_FUNDS');
 
-  state.deeds.get(String(tileIndex))!.buildings += 1;
+  const deed = state.deeds.get(String(tileIndex))!;
+  deed.buildings += 1;
+  emit(state, 'BUILD_CHANGED', { playerId, tileIndex, buildings: deed.buildings });
   return OK;
 }
 
@@ -119,6 +108,7 @@ export function sellBuilding(
   const district = config.districts[tile.districtId];
   deed.buildings -= 1;
   bankTransfer(state, BANK, playerId, Math.floor(district.buildCost * district.sellRefund));
+  emit(state, 'BUILD_CHANGED', { playerId, tileIndex, buildings: deed.buildings });
   return OK;
 }
 
@@ -138,6 +128,7 @@ export function mortgage(
 
   deed.mortgaged = true;
   bankTransfer(state, BANK, playerId, tile.mortgageValue);
+  emit(state, 'MORTGAGE_CHANGED', { playerId, tileIndex, mortgaged: true });
   return OK;
 }
 
@@ -159,5 +150,6 @@ export function unmortgage(
   if (!bankTransfer(state, playerId, BANK, cost).ok) return fail('INSUFFICIENT_FUNDS');
 
   deed.mortgaged = false;
+  emit(state, 'MORTGAGE_CHANGED', { playerId, tileIndex, mortgaged: false });
   return OK;
 }

@@ -219,6 +219,41 @@ describe('GameRoom (WS)', () => {
     await host.leave();
   });
 
+  it('a reconnected player is not knocked offline when the old grace window expires', async () => {
+    // Mirrors a mid-game reload: an unconsented drop holds the seat via
+    // allowReconnection; the app rejoins on a NEW socket. The stale grace
+    // expiry must NOT flip the (already reconnected) player to offline/AI.
+    const host = await colyseus.sdk.create('game_room', {
+      code: 'GRAC', playerId: 'p1', name: 'P1', persist: false, graceS: 0.3,
+    });
+    await host.waitForMessage('JOINED');
+    const guest = await colyseus.sdk.join('game_room', { code: 'GRAC', playerId: 'p2', name: 'P2' });
+    const token2 = (await guest.waitForMessage('JOINED')).reconnectToken;
+    host.send('START_GAME', { requestId: 's' });
+    await delay(100);
+    const server = colyseus.getRoomById(host.roomId) as { state: GameState };
+    assert.equal(server.state.phase as string, 'playing');
+
+    // unconsented drop → seat held for graceS, marked reconnecting
+    await guest.leave(false);
+    await delay(30);
+    assert.equal(server.state.players.get('p2')!.connection, 'reconnecting');
+
+    // reconnect promptly on a new socket with the token → back online
+    const rejoined = await colyseus.sdk.join('game_room', { code: 'GRAC', playerId: 'p2', reconnectToken: token2 });
+    await rejoined.waitForMessage('JOINED');
+    await delay(20);
+    assert.equal(server.state.players.get('p2')!.connection, 'online');
+
+    // let the OLD grace window lapse — must stay online (not AI takeover)
+    await delay(400);
+    assert.equal(server.state.players.get('p2')!.connection, 'online');
+    assert.equal(server.state.players.get('p2')!.isAI, false);
+
+    await rejoined.leave();
+    await host.leave();
+  });
+
   it('auto-plays to game_over via timers when no one acts', async () => {
     const room = await colyseus.createRoom<GameState>('game_room', {
       seed: 'auto-1',

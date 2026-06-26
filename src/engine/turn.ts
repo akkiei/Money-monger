@@ -25,6 +25,7 @@ import { startAuction } from './auction';
 import { buyProperty } from './property';
 import { fail, OK, type ActionResult } from './result';
 import { rollDice, type DiceRoll } from './rng';
+import { emit } from './emit';
 
 export interface RollOutcome {
   ok: boolean;
@@ -87,12 +88,10 @@ export function roll(state: GameState, config: BoardConfig = BOARD_CONFIG): Roll
   const mv = move(state, playerId, dice.total, config);
   resolveLanding(state, playerId, dice.total, config);
 
-  state.rollAgain =
-    dice.isDoubles &&
-    state.turnDoubles < GAME_CONFIG.MAX_DOUBLES_IN_A_ROW &&
-    !isUnderAudit(state, playerId) &&
-    p.status === 'active';
-  state.awaitingRoll = decisionPending(state) ? false : state.rollAgain;
+  // One roll per turn (no doubles bonus roll). After the roll, the player only
+  // resolves any pending decision (buy/pass/raise) and then ends the turn.
+  state.rollAgain = false;
+  state.awaitingRoll = false;
 
   return {
     ok: true,
@@ -121,7 +120,11 @@ function move(
     if (idx === 0) passedStart = true;
   }
   p.position = (from + steps) % total;
-  if (passedStart) bankPay(state, playerId, computeSalary(config, false));
+  if (passedStart) {
+    const salary = computeSalary(config, false);
+    bankPay(state, playerId, salary);
+    emit(state, 'SALARY_PAID', { playerId, amount: salary });
+  }
   return { path, passedStart };
 }
 
@@ -136,7 +139,9 @@ function teleport(
   const wrapped = to <= p.position;
   p.position = to;
   if (collectSalary && (wrapped || to === 0)) {
-    bankPay(state, playerId, computeSalary(config, false));
+    const salary = computeSalary(config, false);
+    bankPay(state, playerId, salary);
+    emit(state, 'SALARY_PAID', { playerId, amount: salary });
   }
 }
 
@@ -169,9 +174,12 @@ export function resolveLanding(
       applyAudit(state, playerId, config);
       return;
 
-    case 'tax':
-      chargeOrResolve(state, playerId, taxAmount(state, playerId, tile, config), null, config);
+    case 'tax': {
+      const amount = taxAmount(state, playerId, tile, config);
+      chargeOrResolve(state, playerId, amount, null, config);
+      emit(state, 'TAX_PAID', { playerId, tileIndex: p.position, amount });
       return;
+    }
 
     case 'property':
     case 'utility': {
@@ -186,7 +194,10 @@ export function resolveLanding(
       }
       if (deed.ownerId === playerId || deed.mortgaged) return;
       const rent = computeRent(state, p.position, diceTotal, config);
-      if (rent > 0) chargeOrResolve(state, playerId, rent, deed.ownerId, config);
+      if (rent > 0) {
+        chargeOrResolve(state, playerId, rent, deed.ownerId, config);
+        emit(state, 'RENT_CHARGED', { payerId: playerId, receiverId: deed.ownerId, tileIndex: p.position, amount: rent });
+      }
       return;
     }
 
@@ -211,7 +222,9 @@ function resolveCard(
 ): void {
   const card = drawCard(state, deck, config);
   if (!card) return;
+  const cashBefore = state.players.get(playerId)?.cash ?? 0;
   const out = applyCardEffect(state, playerId, card, config);
+  emit(state, 'CARD_DRAWN', { playerId, deck, cardId: card.id, delta: (state.players.get(playerId)?.cash ?? 0) - cashBefore });
   if (out.moveTo !== undefined) {
     teleport(state, playerId, out.moveTo, out.collectSalaryOnPass === true, config);
     if (out.applyAuditAfterMove) applyAudit(state, playerId, config);
@@ -225,8 +238,10 @@ export function decideBuy(
 ): ActionResult {
   const pp = state.pendingPurchase;
   if (!pp) return fail('ILLEGAL_ACTION');
+  const before = state.players.get(pp.playerId)?.cash ?? 0;
   const res = buyProperty(state, pp.playerId, pp.tileIndex, config);
   if (!res.ok) return res;
+  emit(state, 'PURCHASE', { playerId: pp.playerId, tileIndex: pp.tileIndex, price: before - (state.players.get(pp.playerId)?.cash ?? 0) });
   state.pendingPurchase = undefined;
   afterDecisionResolved(state);
   return OK;
@@ -241,6 +256,8 @@ export function decidePass(
   const tileIndex = pp.tileIndex;
   state.pendingPurchase = undefined;
   startAuction(state, tileIndex, config); // auction-unsold on by default (MVP)
+  const a = state.pendingAuction;
+  if (a) emit(state, 'AUCTION_STARTED', { tileIndex, endsAt: a.endsAt, eligibleIds: [...a.eligibleIds].filter((x): x is string => !!x) });
   afterDecisionResolved(state);
   return OK;
 }

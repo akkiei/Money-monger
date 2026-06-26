@@ -7,6 +7,7 @@ import type { AuditChoice, PlayerId } from '../shared/types';
 import { AuditState, type GameState } from '../state/schema';
 import { auditTileIndex } from './board';
 import { bankCharge } from './banker';
+import { emit } from './emit';
 import { fail, OK, type ActionResult } from './result';
 
 export function isUnderAudit(state: GameState, playerId: PlayerId): boolean {
@@ -25,6 +26,7 @@ export function applyAudit(
   a.turnsLeft = config.auditRules.turns;
   a.doubleAttempts = 0;
   p.audit = a;
+  emit(state, 'AUDIT_APPLIED', { playerId, turns: a.turnsLeft });
 }
 
 export function clearAudit(state: GameState, playerId: PlayerId): void {
@@ -47,17 +49,26 @@ export function resolveAudit(
         return fail('INSUFFICIENT_FUNDS');
       }
       clearAudit(state, playerId);
+      emit(state, 'AUDIT_RESOLVED', { playerId, method: 'pay' });
       return OK;
     }
     case 'card': {
       if (p.clearanceCards <= 0) return fail('ILLEGAL_ACTION');
       p.clearanceCards -= 1;
       clearAudit(state, playerId);
+      emit(state, 'AUDIT_RESOLVED', { playerId, method: 'card' });
       return OK;
     }
     case 'wait': {
       p.audit.turnsLeft -= 1;
-      if (p.audit.turnsLeft <= 0) clearAudit(state, playerId);
+      // Waiting consumes the turn: clear the roll flags so the room can advance
+      // play to the next player (the room ends the turn after a 'wait').
+      state.rollAgain = false;
+      state.awaitingRoll = false;
+      if (p.audit.turnsLeft <= 0) {
+        clearAudit(state, playerId);
+        emit(state, 'AUDIT_RESOLVED', { playerId, method: 'wait' });
+      }
       return OK;
     }
     default:
@@ -81,6 +92,7 @@ export function registerAuditRoll(
 
   if (isDoubles) {
     clearAudit(state, playerId);
+    emit(state, 'AUDIT_RESOLVED', { playerId, method: 'doubles' });
     return { released: true, autoReleased: false };
   }
 
@@ -91,6 +103,7 @@ export function registerAuditRoll(
     p.audit.turnsLeft <= 0
   ) {
     clearAudit(state, playerId);
+    emit(state, 'AUDIT_RESOLVED', { playerId, method: 'auto' });
     return { released: false, autoReleased: true };
   }
   return { released: false, autoReleased: false };

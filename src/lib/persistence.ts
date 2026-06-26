@@ -19,6 +19,21 @@ export interface RoomRowInput {
   serverInstance: string;
 }
 
+// Ensure a profiles row exists for a player (rooms.host_id / room_players.player_id
+// FK into profiles). The on_auth_user_created trigger normally handles this, but
+// users created before it — or any gap — would break the FK. Service-role upsert
+// with DO NOTHING never clobbers an existing profile.
+export async function ensureProfile(id: string, name: string): Promise<void> {
+  try {
+    const { error } = await supabase
+      .from('profiles')
+      .upsert({ id, display_name: name || 'Player', is_guest: true }, { onConflict: 'id', ignoreDuplicates: true });
+    if (error) throw error;
+  } catch (err) {
+    console.error(TAG, 'ensureProfile failed', getMessage(err));
+  }
+}
+
 // Insert a rooms row; returns the new room id (uuid) or null on failure.
 export async function createRoomRow(input: RoomRowInput): Promise<string | null> {
   try {
@@ -121,6 +136,48 @@ export async function loadLatestSnapshot(
     console.error(TAG, 'loadLatestSnapshot failed', getMessage(err));
     return null;
   }
+}
+
+// Find a still-'playing' room with this code (for resume-after-restart). Codes
+// are reused across finished games, so we filter on the active status.
+export async function findResumableRoom(
+  code: string,
+): Promise<{ id: string; status: string } | null> {
+  try {
+    const { data, error } = await supabase
+      .from('rooms')
+      .select('id, status')
+      .eq('code', code)
+      .eq('status', 'playing')
+      .limit(1);
+    if (error) throw error;
+    const row = data?.[0];
+    return row ? { id: row.id as string, status: row.status as string } : null;
+  } catch (err) {
+    console.error(TAG, 'findResumableRoom failed', getMessage(err));
+    return null;
+  }
+}
+
+// Load playerId → reconnectToken for every seat in a room. Needed after a
+// restart so rejoining players can be re-authenticated against their seat.
+export async function loadSeatTokens(roomId: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  try {
+    const { data, error } = await supabase
+      .from('room_players')
+      .select('player_id, reconnect_token')
+      .eq('room_id', roomId);
+    if (error) throw error;
+    for (const row of data ?? []) {
+      if (row.player_id && row.reconnect_token) {
+        out.set(row.player_id as string, row.reconnect_token as string);
+      }
+    }
+  } catch (err) {
+    console.error(TAG, 'loadSeatTokens failed', getMessage(err));
+  }
+  return out;
 }
 
 export interface MatchRowInput {

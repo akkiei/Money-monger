@@ -41,6 +41,7 @@ import {
   startAuction,
   submitBid,
   fold,
+  foldAbsentBidders,
   allBidsIn,
   resolveAuction,
 } from './auction';
@@ -215,18 +216,18 @@ describe('property actions', () => {
     assert.equal(s.players.get('p1')!.cash, 910);
     assert.equal(s.players.get('p1')!.pendingDiscount, false);
   });
-  it('enforces monopoly + even-build', () => {
+  it('upgrades any owned property — no monopoly / even-build required', () => {
     const s = game(2);
     s.players.get('p1')!.cash = 1000;
-    give(s, 'p1', [1]);
-    assert.ok(!buildHouse(s, 'p1', 1).ok); // no monopoly
-    give(s, 'p1', [5, 7]);
-    assert.ok(buildHouse(s, 'p1', 1).ok); // all at 0 → ok
-    assert.ok(!buildHouse(s, 'p1', 1).ok); // even-build: must build 5/7 first
-    assert.ok(buildHouse(s, 'p1', 5).ok);
-    assert.ok(buildHouse(s, 'p1', 7).ok);
-    assert.ok(buildHouse(s, 'p1', 1).ok); // now level 2 allowed
+    give(s, 'p1', [1]); // a single property, not the whole color group
+    assert.ok(buildHouse(s, 'p1', 1).ok); // allowed on a lone owned property
+    assert.ok(buildHouse(s, 'p1', 1).ok); // again — no even-build constraint
     assert.equal(s.deeds.get('1')!.buildings, 2);
+    assert.ok(!buildHouse(s, 'p2', 1).ok); // not the owner
+    assert.ok(buildHouse(s, 'p1', 1).ok); // 3
+    assert.ok(buildHouse(s, 'p1', 1).ok); // 4 (max)
+    assert.equal(s.deeds.get('1')!.buildings, 4);
+    assert.ok(!buildHouse(s, 'p1', 1).ok); // already at the max level
   });
   it('sell refunds 50% and respects even-sell', () => {
     const s = game(2);
@@ -288,6 +289,37 @@ describe('audit', () => {
     applyAudit(s, 'p1');
     for (let i = 0; i < BOARD_CONFIG.auditRules.turns; i++) resolveAudit(s, 'p1', 'wait');
     assert.ok(!isUnderAudit(s, 'p1'));
+  });
+  it('wait consumes the turn: clears awaitingRoll so play can advance', () => {
+    const s = game(2); // p1 active, awaitingRoll = true
+    applyAudit(s, 'p1');
+    beginTurn(s); // p1's turn starts (still under audit)
+    assert.equal(s.awaitingRoll, true);
+
+    assert.ok(resolveAudit(s, 'p1', 'wait').ok);
+    assert.equal(s.awaitingRoll, false); // turn consumed
+    assert.equal(s.players.get('p1')!.audit?.turnsLeft, BOARD_CONFIG.auditRules.turns - 1);
+    assert.ok(isUnderAudit(s, 'p1')); // turns remain → still serving
+
+    // with the roll flag cleared, the turn can legally end → next player
+    assert.ok(endTurn(s).ok);
+    assert.equal(activePlayerId(s), 'p2');
+  });
+  it('a failed audit roll consumes the turn (turn can end)', () => {
+    const s = game(2);
+    applyAudit(s, 'p1');
+    // pick a cursor whose next two draws differ → a non-doubles roll
+    let c = 0;
+    while (die('unit-seed', c) === die('unit-seed', c + 1)) c++;
+    s.rngCursor = c;
+    beginTurn(s);
+
+    const out = roll(s);
+    assert.ok(out.ok);
+    assert.equal(out.auditRoll, true); // didn't break out
+    assert.equal(s.awaitingRoll, false); // turn consumed
+    assert.ok(endTurn(s).ok);
+    assert.equal(activePlayerId(s), 'p2');
   });
   it('rolling doubles releases; max failed attempts auto-releases', () => {
     const s = game(2);
@@ -476,6 +508,18 @@ describe('auction', () => {
     s.players.get('p1')!.cash = 50;
     startAuction(s, 1);
     assert.ok(!submitBid(s, 'p1', 60).ok); // 60 > cash 50 (also below price? price 60, cash 50)
+  });
+  it('does not wait on a disconnected bidder — they auto-fold', () => {
+    const s = game(3);
+    s.players.get('p3')!.connection = 'offline'; // dropped, won't return
+    startAuction(s, 1);
+    foldAbsentBidders(s); // disconnected p3 folded immediately
+    assert.ok(s.pendingAuction!.submittedIds.includes('p3'));
+    assert.ok(!allBidsIn(s)); // still waiting on the two connected players
+    submitBid(s, 'p1', 60);
+    fold(s, 'p2');
+    assert.ok(allBidsIn(s)); // resolves without ever waiting on p3
+    assert.equal(resolveAuction(s).winnerId, 'p1');
   });
 });
 
