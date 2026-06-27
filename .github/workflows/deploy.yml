@@ -20,6 +20,11 @@ jobs:
   ci:
     name: Typecheck · Test · Build
     runs-on: ubuntu-latest
+    # Dummy values: the suite runs with persist:false and never calls Supabase,
+    # but supabase.ts builds its client at import time and needs these set.
+    env:
+      SUPABASE_URL: https://example.supabase.co
+      SUPABASE_SERVICE_ROLE_KEY: ci-dummy-not-used
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
