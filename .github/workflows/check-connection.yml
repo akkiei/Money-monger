@@ -1,0 +1,35 @@
+name: Check VM connection
+
+# Manual sanity check: validates the deploy secrets by SSHing into the VM and
+# reporting Node / pm2 / app-dir / .env status — without deploying anything.
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SSH_HOST: ${{ secrets.AZURE_SSH_HOST }}
+      SSH_USER: ${{ secrets.AZURE_SSH_USER }}
+      SSH_PORT: ${{ secrets.AZURE_SSH_PORT || '22' }}
+      APP_DIR: ${{ secrets.AZURE_APP_DIR }}
+    steps:
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          install -m 600 /dev/null ~/.ssh/id_deploy
+          echo "${{ secrets.AZURE_SSH_KEY }}" > ~/.ssh/id_deploy
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Probe the VM
+        # APP_DIR is set on the remote command line from the local secret, so the
+        # quoted heredoc (expanded on the VM) can read it.
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "APP_DIR='$APP_DIR' bash -s" <<'EOF'
+            echo "connected as $(whoami)@$(hostname)"
+            echo "node: $(node -v 2>/dev/null || echo MISSING)"
+            echo "pm2:  $(pm2 -v 2>/dev/null || echo MISSING)"
+            if [ -d "$APP_DIR" ]; then echo "app dir: $APP_DIR (exists)"; else echo "app dir: $APP_DIR (MISSING — create it)"; fi
+            if [ -f "$APP_DIR/.env" ]; then echo ".env: present"; else echo ".env: MISSING — server won't start"; fi
+          EOF

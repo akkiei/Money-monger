@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "test": "node --import tsx --test src/engine/*.test.ts src/rooms/*.test.ts",
     "test:db": "node --import tsx --test src/lib/*.test.ts"
