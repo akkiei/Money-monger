@@ -4,8 +4,11 @@
   "private": true,
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
-    "start": "node dist/index.js"
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test src/engine/*.test.ts src/rooms/*.test.ts",
+    "test:db": "node --import tsx --test src/lib/*.test.ts"
   },
   "dependencies": {
     "@colyseus/schema": "^2.0.0",
@@ -15,6 +18,7 @@
     "ws": "^8.21.0"
   },
   "devDependencies": {
+    "@colyseus/testing": "^0.15.4",
     "@types/node": "^20.0.0",
     "@types/ws": "^8.18.1",
     "tsx": "^4.0.0",

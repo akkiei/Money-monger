@@ -1,0 +1,94 @@
+name: CI / Deploy
+
+# Triggers:
+#   • Push to main      → CI, then auto-deploy to the Azure VM.
+#   • Push to develop    → CI only (no deploy).
+#   • Pull request       → CI only.
+#   • Manual "Run workflow" (any branch, e.g. develop) → CI, then deploy that branch.
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+# Never let two deploys to the same environment overlap.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Typecheck · Test · Build
+    runs-on: ubuntu-latest
+    # Dummy values: the suite runs with persist:false and never calls Supabase,
+    # but supabase.ts builds its client at import time and needs these set.
+    env:
+      SUPABASE_URL: https://example.supabase.co
+      SUPABASE_SERVICE_ROLE_KEY: ci-dummy-not-used
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  deploy:
+    name: Deploy to Azure VM (pm2)
+    needs: ci
+    # auto-deploy only on a push to main; manual dispatch deploys whatever
+    # branch it was launched from (e.g. develop). PRs never deploy.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SSH_HOST: ${{ secrets.AZURE_SSH_HOST }}
+      SSH_USER: ${{ secrets.AZURE_SSH_USER }}
+      SSH_PORT: ${{ secrets.AZURE_SSH_PORT || '22' }}
+      APP_DIR: ${{ secrets.AZURE_APP_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          install -m 600 /dev/null ~/.ssh/id_deploy
+          echo "${{ secrets.AZURE_SSH_KEY }}" > ~/.ssh/id_deploy
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Sync build to the VM
+        run: |
+          SSH="ssh -i ~/.ssh/id_deploy -p $SSH_PORT"
+          # compiled output: --delete clears stale files (only affects dist/)
+          rsync -az --delete -e "$SSH" dist/ "$SSH_USER@$SSH_HOST:$APP_DIR/dist/"
+          # manifests + pm2 config: no --delete, so the VM's .env / node_modules survive
+          rsync -az -e "$SSH" package.json package-lock.json ecosystem.config.cjs \
+            "$SSH_USER@$SSH_HOST:$APP_DIR/"
+
+      - name: Install prod deps, reload, and verify
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "APP_DIR='$APP_DIR' bash -s" <<'EOF'
+            set -e
+            cd "$APP_DIR"
+            npm ci --omit=dev
+            pm2 startOrReload ecosystem.config.cjs --update-env
+            pm2 save
+            # healthcheck: a crash-on-boot (e.g. bad/missing .env) must fail the deploy
+            sleep 4
+            if node -e 'const{execSync}=require("child_process");const j=JSON.parse(execSync("pm2 jlist").toString());const p=j.find(x=>x.name==="boardgame-server");process.exit(p&&p.pm2_env&&p.pm2_env.status==="online"?0:1)'; then
+              echo "✅ boardgame-server is online"
+            else
+              echo "❌ boardgame-server is not online — recent logs:"
+              pm2 logs boardgame-server --lines 40 --nostream || true
+              exit 1
+            fi
+          EOF
