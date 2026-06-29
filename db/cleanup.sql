@@ -8,8 +8,14 @@
 --
 -- Cascade chain: deleting a `rooms` row removes its `room_players` and
 -- `game_snapshots` (already ON DELETE CASCADE) and — after step 1 — its
--- `matches` history row too. `profiles` (shared identity → auth.users) are
--- intentionally left untouched; orphaned anonymous users are a separate concern.
+-- `matches` history row too.
+--
+-- `profiles` are reaped by a SEPARATE job (step 4): anonymous accounts are deleted
+-- 24h after signup at the `auth.users` level (which cascades to the profile row),
+-- but only once no surviving room/match still references them — those FKs are
+-- RESTRICT, so an in-use profile can't be deleted yet and is reaped on a later run
+-- after its games are gone. Deleting `auth.users` (not `profiles` directly) avoids
+-- leaving an orphaned auth row with no profile.
 -- ─────────────────────────────────────────────────────────────
 
 -- 1. Match history must die with its room (the only FK that didn't cascade).
@@ -49,7 +55,46 @@ select cron.schedule(
   $$ select public.cleanup_old_games(); $$
 );
 
+-- ─────────────────────────────────────────────────────────────
+-- 4. Guest profile cleanup (SEPARATE job). Delete anonymous accounts 24h after
+--    signup; the profile row cascades (profiles.id → auth.users ON DELETE CASCADE).
+--    Guarded by NOT EXISTS so a profile still referenced by a surviving room/match
+--    (those FKs are RESTRICT) isn't deleted yet — it's reaped on a later run once
+--    its games age out. Scoped to anonymous guests so future logged-in users survive.
+-- ─────────────────────────────────────────────────────────────
+create or replace function public.cleanup_old_profiles()
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  deleted integer;
+begin
+  delete from auth.users u
+  where u.is_anonymous
+    and u.created_at < now() - interval '24 hours'
+    and not exists (select 1 from rooms        r where r.host_id   = u.id)
+    and not exists (select 1 from room_players p where p.player_id = u.id)
+    and not exists (select 1 from matches      m where m.winner_id = u.id);
+  get diagnostics deleted = row_count;  -- profiles row removed via cascade
+  return deleted;
+end;
+$$;
+
+-- Separate schedule, offset 30 min after the game sweep so room/match references
+-- are cleared first (lets more profiles become eligible in the same window).
+select cron.unschedule('cleanup-old-profiles')
+where exists (select 1 from cron.job where jobname = 'cleanup-old-profiles');
+
+select cron.schedule(
+  'cleanup-old-profiles',
+  '30 */12 * * *',                      -- every 12 hours, 30 min after game sweep
+  $$ select public.cleanup_old_profiles(); $$
+);
+
 -- Verify / inspect afterwards:
---   select * from cron.job where jobname = 'cleanup-old-games';
+--   select * from cron.job where jobname in ('cleanup-old-games','cleanup-old-profiles');
 --   select * from cron.job_run_details order by start_time desc limit 5;
---   select public.cleanup_old_games();   -- run once manually
+--   select public.cleanup_old_games();      -- run once manually
+--   select public.cleanup_old_profiles();   -- run once manually
