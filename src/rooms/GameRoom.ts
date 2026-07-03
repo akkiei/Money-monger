@@ -208,14 +208,20 @@ export class GameRoom extends Room<GameState> {
     // Cap seats at the palette size so every player gets a unique color.
     if (this.state.players.size >= PLAYER_COLORS.length) throw new Error('ROOM_FULL');
 
+    // Names must be unique within a game (case-insensitive, trimmed) so players
+    // stay distinguishable on the board and in the activity feed. Only new seats
+    // are checked — a rejoin keeps its original name.
+    const name = (options.name ?? 'Player').trim() || 'Player';
+    const nameTaken = [...this.state.players.values()].some(
+      (p) => p.name.trim().toLowerCase() === name.toLowerCase(),
+    );
+    if (nameTaken) throw new Error('NAME_TAKEN');
+
     const isHost = this.state.players.size === 0;
     const color = pickColor([...this.state.players.values()].map((p) => p.color));
     this.state.players.set(
       playerId,
-      createPlayer(
-        { id: playerId, name: options.name ?? 'Player', color, isHost },
-        this.state.startingCash,
-      ),
+      createPlayer({ id: playerId, name, color, isHost }, this.state.startingCash),
     );
     this.playerOf.set(client.sessionId, playerId);
     this.liveSession.set(playerId, client.sessionId);
@@ -226,11 +232,11 @@ export class GameRoom extends Room<GameState> {
     const token = randomUUID();
     this.tokens.set(playerId, token);
     client.send('JOINED', { playerId, code: this.state.code, reconnectToken: token });
-    this.broadcast('PLAYER_JOINED', { playerId, name: options.name ?? 'Player' });
+    this.broadcast('PLAYER_JOINED', { playerId, name });
 
     if (this.persist) {
       const seat = this.state.players.size;
-      void this.persistSeat(playerId, options.name ?? 'Player', seat, token);
+      void this.persistSeat(playerId, name, seat, token);
     }
   }
 
